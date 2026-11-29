@@ -98,8 +98,16 @@ LOG_DIR="/var/log/tad-module"
 PIDFILE="${RUN_DIR}/tad-module.pid"
 LOGFILE="${LOG_DIR}/tad-module.log"
 CFG="${PKG_ETC}/config.json"
-AUTH="${PKG_ETC}/web-auth.json"
-PROXY_TOKEN="${PKG_ETC}/proxy-token"
+# root 写入的正式运行参数与凭据(luodaoyi review #40 配置边界):etc 由
+# postinst(套件用户)创建、套件用户可写,root 不在其中生成/改权限/覆盖
+# 任何文件。正式 cfg、Web 凭据、反代密钥放 root 控制目录 ROOT_ETC(0700,
+# 每次 start 前 trusted_dir 校验);etc 里的旧 cfg/凭据只作为「交接数据」
+# 由 root 只读解析导入,永不执行、永不改写。常量单独一行,测试按行替换。
+ROOT_ETC="/var/lib/tad-module"
+AUTH="${ROOT_ETC}/web-auth.json"
+PROXY_TOKEN="${ROOT_ETC}/proxy-token"
+LEGACY_CFG_FILE="${PKG_ETC}/tad-module.cfg"
+LEGACY_AUTH="${PKG_ETC}/web-auth.json"
 BASE_PATH="/webman/3rdparty/${PKG}"
 NGINX_CONF_DIR="/usr/local/etc/nginx/conf.d"
 # 真机教训（SA6400/RR）：DSM 的 nginx 按模式 conf.d/dsm.*.conf 收纳 server 块内
@@ -109,15 +117,124 @@ NGINX_CONF="${NGINX_CONF_DIR}/dsm.${PKG}.conf"
 
 HTTP_ADDR="127.0.0.1:8123"
 IT87_FORCE_ID=""
-CFG_FILE="${PKG_ETC}/tad-module.cfg"
+CFG_FILE="${ROOT_ETC}/tad-module.cfg"
+_CR="$(printf '\r')"
+
+# ---- 运行参数的唯一数据解析器(luodaoyi review #40):root 侧所有配置读取
+# (顶部读取、start 补读、旧配置导入)都走这里,绝不 source/eval 文件。
+# 只接受空行、# 注释与两个键 HTTP_ADDR / IT87_FORCE_ID 的赋值(值可用双引号、
+# 单引号或不加引号);任何其他语句、未知键、重复键或非法值 → 整个文件拒绝。
+# 地址会进入 nginx 配置与 serve 参数,必须是规范格式,原始输入不外传。
+
+# norm_http_addr <addr>:合法则回显规范化地址(端口去前导零),否则返回 1。
+# host 允许:空(旧版 ":8123" 通配,start 迁移)、localhost、IPv4 点分十进制
+# (无前导零)、方括号 IPv6(仅十六进制与冒号)。端口 1-65535。
+norm_http_addr() {
+  _na="$1"
+  case "${_na}" in *:*) ;; *) return 1 ;; esac
+  _na_port="${_na##*:}"
+  _na_host="${_na%:*}"
+  case "${_na_port}" in ''|*[!0-9]*) return 1 ;; esac
+  while :; do
+    case "${_na_port}" in 0[0-9]*) _na_port="${_na_port#0}" ;; *) break ;; esac
+  done
+  case "${#_na_port}" in [1-5]) ;; *) return 1 ;; esac
+  [ "${_na_port}" -ge 1 ] && [ "${_na_port}" -le 65535 ] || return 1
+  case "${_na_host}" in
+    ''|localhost) ;;
+    \[*\])
+      _na_in="${_na_host#\[}"
+      _na_in="${_na_in%\]}"
+      case "${_na_in}" in ''|*[!0-9A-Fa-f:]*) return 1 ;; esac
+      case "${_na_in}" in *:*) ;; *) return 1 ;; esac
+      [ "${#_na_in}" -le 39 ] || return 1
+      ;;
+    *)
+      case "${_na_host}" in *[!0-9.]*) return 1 ;; esac
+      _na_rest="${_na_host}."
+      _na_n=0
+      while [ -n "${_na_rest}" ]; do
+        _na_oct="${_na_rest%%.*}"
+        _na_rest="${_na_rest#*.}"
+        case "${_na_oct}" in ''|0[0-9]*) return 1 ;; esac
+        [ "${#_na_oct}" -le 3 ] && [ "${_na_oct}" -le 255 ] || return 1
+        _na_n=$((_na_n + 1))
+      done
+      [ "${_na_n}" -eq 4 ] || return 1
+      ;;
+  esac
+  printf '%s:%s\n' "${_na_host}" "${_na_port}"
+}
+
+# valid_it87_id <id>:空或 1-16 位字母数字(如 0x8620),拼进 modprobe 参数
+valid_it87_id() {
+  case "$1" in
+    '') return 0 ;;
+    *[!0-9A-Za-z]*) return 1 ;;
+  esac
+  [ "${#1}" -le 16 ]
+}
+
+# parse_cfg_file <file>:成功返回 0 并设置 _pc_has_addr/_pc_addr/
+# _pc_has_it87/_pc_it87;非普通文件或符号链接、任何非配置语句返回 1。
+# 不回显文件内容(拒绝原因只记行号)。
+parse_cfg_file() {
+  _pc_has_addr=0; _pc_addr=""; _pc_has_it87=0; _pc_it87=""; _pc_bad_line=0
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  _pc_no=0
+  while IFS= read -r _pc_l || [ -n "${_pc_l}" ]; do
+    _pc_no=$((_pc_no + 1))
+    _pc_l="${_pc_l%"${_CR}"}"
+    _pc_l="${_pc_l#"${_pc_l%%[! 	]*}"}"
+    _pc_l="${_pc_l%"${_pc_l##*[! 	]}"}"
+    case "${_pc_l}" in ''|'#'*) continue ;; esac
+    case "${_pc_l}" in
+      HTTP_ADDR=*|IT87_FORCE_ID=*) ;;
+      *) _pc_bad_line=${_pc_no}; return 1 ;;
+    esac
+    _pc_k="${_pc_l%%=*}"
+    _pc_v="${_pc_l#*=}"
+    case "${_pc_v}" in
+      \"*\") _pc_v="${_pc_v#\"}"; _pc_v="${_pc_v%\"}" ;;
+      \'*\') _pc_v="${_pc_v#\'}"; _pc_v="${_pc_v%\'}" ;;
+    esac
+    case "${_pc_k}" in
+      HTTP_ADDR)
+        [ "${_pc_has_addr}" = 0 ] || { _pc_bad_line=${_pc_no}; return 1; }
+        _pc_addr="$(norm_http_addr "${_pc_v}")" || { _pc_bad_line=${_pc_no}; return 1; }
+        _pc_has_addr=1
+        ;;
+      IT87_FORCE_ID)
+        [ "${_pc_has_it87}" = 0 ] || { _pc_bad_line=${_pc_no}; return 1; }
+        valid_it87_id "${_pc_v}" || { _pc_bad_line=${_pc_no}; return 1; }
+        _pc_it87="${_pc_v}"
+        _pc_has_it87=1
+        ;;
+    esac
+  done < "$1"
+  return 0
+}
+
+# load_cfg <file>:解析成功才把值应用到 HTTP_ADDR/IT87_FORCE_ID(缺省键保持
+# 默认);失败不改任何变量。
+load_cfg() {
+  parse_cfg_file "$1" || return 1
+  [ "${_pc_has_addr}" = 1 ] && HTTP_ADDR="${_pc_addr}"
+  [ "${_pc_has_it87}" = 1 ] && IT87_FORCE_ID="${_pc_it87}"
+  return 0
+}
+
 # luodaoyi R18:按「是否确实已经读取」判断(start 分支据此决定是否补读),
 # 不以文件存在性二次判断——配置在顶部检查之后、进入 start 之前由另一
 # 写入方发布时(竞争窗口),未读标志仍为 0,start 会正确补读。
 _cfg_read_done=0
+_cfg_invalid=0
 if [ -f "${CFG_FILE}" ]; then
-  # shellcheck disable=SC1090
-  . "${CFG_FILE}" || true
-  _cfg_read_done=1
+  if load_cfg "${CFG_FILE}"; then
+    _cfg_read_done=1
+  else
+    _cfg_invalid=1
+  fi
 fi
 
 # PID 可能跨重启残留或被复用；同时验证进程、启动 tick 和本次 boot。
@@ -234,10 +351,11 @@ trusted_dir() {
   [ "$(stat -c %u "$1" 2>/dev/null)" = "${_euid}" ] || return 1
   _mode_no_gw "$1" || return 1
 }
-# 不存在时以 0755 创建(mkdir 不跟随已存在的目录项;已存在则只校验)
+# ensure_trusted_dir <dir> [umask]:不存在时按 umask(默认 022→0755)创建
+# (mkdir 不跟随已存在的目录项;已存在则只校验,不改权限)
 ensure_trusted_dir() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
-    ( umask 022; mkdir "$1" ) 2>/dev/null || true
+    ( umask "${2:-022}"; mkdir "$1" ) 2>/dev/null || true
   fi
   trusted_dir "$1"
 }
@@ -289,15 +407,34 @@ ensure_it87() {
 
 ensure_web_auth() {
   # 仅非回环监听需要：没有凭据文件就生成一份（守护进程 fail-closed，
-  # 非回环无凭据会拒绝启动）。密码同时打印在启动日志里可见的文件中。
+  # 非回环无凭据会拒绝启动）。凭据在 root 控制目录(AUTH 所在目录),
+  # 密码同目录 initial-password.txt。旧版 etc/web-auth.json(postinst 以
+  # 套件用户生成)只按固定格式解析导入用户名/密码——兼容升级后原密码
+  # 不变;格式不符则重新生成。root 不改写 etc 里的旧文件。
   [ -f "${AUTH}" ] && return 0
+  _wa_dir="$(dirname "${AUTH}")"
+  _wa_user="admin"
+  _wa_pw=""
+  if [ "${LEGACY_AUTH}" != "${AUTH}" ] && [ -f "${LEGACY_AUTH}" ] && [ ! -L "${LEGACY_AUTH}" ] \
+     && [ "$(wc -l < "${LEGACY_AUTH}" 2>/dev/null)" -le 1 ] 2>/dev/null; then
+    _wa_line="$(head -c 512 "${LEGACY_AUTH}" 2>/dev/null | tr -d '\r\n')"
+    if printf '%s\n' "${_wa_line}" | grep -Eqx '\{"username":"[A-Za-z0-9_.-]{1,64}","password":"[A-Za-z0-9]{8,128}"\}'; then
+      _wa_user="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"\([^"]*\)","password":"[^"]*"}$/\1/p')"
+      _wa_pw="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"[^"]*","password":"\([^"]*\)"}$/\1/p')"
+      log_root "ensure_web_auth:导入旧版 etc 凭据(只解析固定格式)"
+    else
+      log_root "ensure_web_auth:旧版 etc 凭据格式不符,不导入,重新生成"
+    fi
+  fi
   (
     umask 077
-    PASSWORD="$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 24)"
-    printf '{"username":"admin","password":"%s"}\n' "${PASSWORD}" > "${AUTH}"
-    printf '%s\n' "${PASSWORD}" > "${PKG_ETC}/initial-password.txt"
+    if [ -z "${_wa_pw}" ]; then
+      _wa_pw="$(tr -dc A-Za-z0-9 < /dev/urandom | head -c 24)"
+    fi
+    printf '{"username":"%s","password":"%s"}\n' "${_wa_user}" "${_wa_pw}" > "${AUTH}"
+    printf '%s\n' "${_wa_pw}" > "${_wa_dir}/initial-password.txt"
   )
-  chmod 600 "${AUTH}" "${PKG_ETC}/initial-password.txt"
+  chmod 600 "${AUTH}" "${_wa_dir}/initial-password.txt"
 }
 
 ensure_proxy_token() {
@@ -343,6 +480,23 @@ ensure_cfg() {
   if [ -f "${CFG_FILE}" ]; then
     return 0
   fi
+  # 旧版配置导入(luodaoyi review #40):升级前 etc/tad-module.cfg 由 postinst
+  # 交接,只经 parse_cfg_file 数据解析(不执行),合法才沿用其地址与 it87
+  # 参数(含旧 ":8123",由 start 迁移);非法则不导入、回落暂存/默认。
+  # 导入优先于暂存(postinst 只在 etc 写不进时才暂存)。
+  _imp_used=0
+  _imp_addr=""
+  _imp_it87=""
+  if [ "${LEGACY_CFG_FILE}" != "${CFG_FILE}" ] && [ -f "${LEGACY_CFG_FILE}" ]; then
+    if parse_cfg_file "${LEGACY_CFG_FILE}"; then
+      _imp_used=1
+      [ "${_pc_has_addr}" = 1 ] && _imp_addr="${_pc_addr}"
+      _imp_it87="${_pc_it87}"
+      log_root "ensure_cfg:导入旧版 etc 配置(只解析数据) HTTP_ADDR=${_imp_addr:-默认}"
+    else
+      log_root "ensure_cfg:旧版 etc 配置第 ${_pc_bad_line} 行不是合法配置项,整文件不导入(不执行其内容)"
+    fi
+  fi
   # 安装向导选值寄存(postinst 写不进 etc 时暂存在 var):有则沿用,
   # cfg 完整落盘成功才消费删除;写不进则保留,下次启动重试。
   # 不 source 暂存文件(CodeRabbit 三轮域外 Major):该文件由套件用户的
@@ -354,7 +508,7 @@ ensure_cfg() {
   # 作废回落默认;非法即忽略。
   WIZ_ADDR=""
   WIZ_ENV="${PKG_VAR}/wizard-install.env"
-  if [ -f "${WIZ_ENV}" ]; then
+  if [ "${_imp_used}" = 0 ] && [ -f "${WIZ_ENV}" ]; then
     wiz_records=0
     wiz_other=0
     while IFS= read -r wiz_line || [ -n "${wiz_line}" ]; do
@@ -407,14 +561,16 @@ ensure_cfg() {
   # 失败或 chmod 600 失败会提前 return 0,若到那时才置位就会漏标,start
   # 会在默认地址报成功。发布成功(committed=1)才清除;此前的所有失败
   # 路径(创建失败/chmod 失败/publish 失败)都保留标志。
-  if [ -n "${WIZ_ADDR}" ]; then
+  # 有效的旧配置导入同理:提交失败时不得以默认地址静默启动
+  if [ -n "${WIZ_ADDR}" ] || [ "${_imp_used}" = 1 ]; then
     _stash_valid_uncommitted=1
   fi
   # 原子提交(luodaoyi 四轮):受信目录内独占创建临时文件(noclobber),
   # 完整写入并校验关键行,先设权限再经 publish_no_replace 原子 no-replace
   # 提交;成功才消费暂存——失败保留原暂存、清残 tmp、记真实结果,下次启动
   # 重试;已有有效配置永不被破坏。
-  final_addr="${WIZ_ADDR:-127.0.0.1:8123}"
+  final_addr="${_imp_addr:-${WIZ_ADDR:-127.0.0.1:8123}}"
+  final_it87="${_imp_it87}"
   # 临时文件在受信的目标目录(etc,与 CFG_FILE 同一文件系统)内独占创建
   # (luodaoyi 五轮:noclobber 防并发残留),创建后验证权限为 0600
   # (root-only);创建失败不静默——记真实结果,保留暂存待下次重试。
@@ -443,13 +599,14 @@ ensure_cfg() {
   if {
       echo "# tad-module（DSM 版）运行参数；修改后重启套件生效"
       echo "# 桌面嵌入模式：只监听本机回环，由 DSM nginx 反代 /webman/3rdparty/tad-module/ 提供，鉴权走 DSM 登录"
-      echo "# 独立端口模式：0.0.0.0:端口 对外监听（启动时会自动生成 Basic 凭据，见 etc/initial-password.txt）"
+      echo "# 独立端口模式：0.0.0.0:端口 对外监听（启动时会自动生成 Basic 凭据，见本目录 initial-password.txt）"
+      echo "# 本文件只按数据解析(仅 HTTP_ADDR / IT87_FORCE_ID 两项),不支持其他 shell 语句"
       echo "HTTP_ADDR=\"${final_addr}\""
-      echo "# it87 探测参数（仅当系统自带 it87 模块时生效，如 force_id=\"IT8620E\"）"
-      echo 'IT87_FORCE_ID=""'
+      echo "# it87 探测参数（仅当系统自带 it87 模块时生效，字母数字，如 0x8620）"
+      echo "IT87_FORCE_ID=\"${final_it87}\""
      } > "${CFG_TMP}" 2>/dev/null \
      && grep -Fqx "HTTP_ADDR=\"${final_addr}\"" "${CFG_TMP}" \
-     && grep -Fqx 'IT87_FORCE_ID=""' "${CFG_TMP}"; then
+     && grep -Fqx "IT87_FORCE_ID=\"${final_it87}\"" "${CFG_TMP}"; then
     # 原子 no-replace 发布(CodeRabbit R10:三处发布统一使用单一已验证
     # 原语 publish_no_replace;权限在 tmp 上设好,发布后不再 chmod 终路径)
     if publish_no_replace "${CFG_TMP}" "${CFG_FILE}"; then
@@ -462,11 +619,9 @@ ensure_cfg() {
     fi
   fi
   if [ "${committed}" = "1" ]; then
-    # 提交成功才消费暂存(有向导选值时),并清除「有效待提交」标志
-    if [ -n "${WIZ_ADDR}" ]; then
-      rm -f "${WIZ_ENV}" 2>/dev/null || true
-      _stash_valid_uncommitted=0
-    fi
+    # 提交成功清除「有效待提交」标志。暂存/旧配置留在套件用户目录原样
+    # 不动(root 不改写套件可写目录);正式 cfg 已存在,此后不再读取它们。
+    _stash_valid_uncommitted=0
   else
     # 写入/提交失败:清残缺临时文件,保留原暂存,下次启动重试自愈,记真实
     # 结果。标志已在解析完成时置位(R20:提前 return 的创建/chmod 失败也
@@ -543,9 +698,11 @@ case "${1:-}" in
     fi
     [ -x "${BIN}" ] || exit 1
     mkdir -p "${PKG_VAR}"
-    for _dir in "${RUN_DIR}" "${LOG_DIR}"; do
-      if ! ensure_trusted_dir "${_dir}"; then
-        log_root "启动失败:运行目录 ${_dir} 不可信(须为运行者独占、组与其他不可写的非链接目录,父目录同样受控),拒绝在其中写 PID/日志"
+    for _dir in "${ROOT_ETC}" "${RUN_DIR}" "${LOG_DIR}"; do
+      _dir_umask=022
+      [ "${_dir}" = "${ROOT_ETC}" ] && _dir_umask=077
+      if ! ensure_trusted_dir "${_dir}" "${_dir_umask}"; then
+        log_root "启动失败:运行目录 ${_dir} 不可信(须为运行者独占、组与其他不可写的非链接目录,父目录同样受控),拒绝在其中写配置/凭据/PID/日志"
         echo "启动失败:运行目录 ${_dir} 不可信,已拒绝启动。详细: $(diag_ref)" >&2
         exit 1
       fi
@@ -556,10 +713,18 @@ case "${1:-}" in
     # 顶部检查后竞争发布的配置、或 ensure_cfg 刚新建的配置,都要进预检
     # 与 serve;顶部已读的配置不再读。
     ensure_cfg
-    if [ "${_cfg_read_done}" = "0" ] && [ -f "${CFG_FILE}" ]; then
-      # shellcheck disable=SC1090
-      . "${CFG_FILE}" || true
-      _cfg_read_done=1
+    if [ "${_cfg_read_done}" = "0" ] && [ "${_cfg_invalid}" = "0" ] && [ -f "${CFG_FILE}" ]; then
+      if load_cfg "${CFG_FILE}"; then
+        _cfg_read_done=1
+      else
+        _cfg_invalid=1
+      fi
+    fi
+    # 正式配置含非配置语句/非法值:拒绝启动(fail-closed,不执行、不猜测)
+    if [ "${_cfg_invalid}" = "1" ]; then
+      log_root "启动失败:${CFG_FILE} 第 ${_pc_bad_line} 行不是合法配置项(只接受 HTTP_ADDR / IT87_FORCE_ID 赋值、注释与空行),不执行文件内容"
+      echo "启动失败:${CFG_FILE} 含非配置语句或非法值,请修正后重启套件。详细: $(diag_ref)" >&2
+      exit 1
     fi
     # luodaoyi R18/R19:启动前未读取到有效配置、且本次 ensure_cfg 解析出
     # 「有效暂存但提交失败」时——绝不能报启动成功却悄悄绑定默认地址。

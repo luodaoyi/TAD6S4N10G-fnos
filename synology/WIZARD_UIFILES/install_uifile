@@ -18,7 +18,7 @@
     "items": [
       {
         "type": "singleselect",
-        "desc": "选择访问方式（安装后也可改 etc/tad-module.cfg 的 HTTP_ADDR）：",
+        "desc": "选择访问方式（安装后也可改 /var/lib/tad-module/tad-module.cfg 的 HTTP_ADDR）：",
         "subitems": [
           {
             "key": "wizard_embed_mode",

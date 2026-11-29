@@ -18,8 +18,7 @@ class SynologyScripts(unittest.TestCase):
             work = Path(tmp)
             source = (ROOT / 'synology/scripts/real-start-stop-status').read_text()
             # Load definitions only: no lifecycle action, module loading or hardware.
-            definitions = source.split('\ncase "${1:-}" in\n')[0]
-            (work / 'functions').write_text(definitions)
+            (work / 'functions').write_text(self._definitions(source))
             (work / 'etc').mkdir()
             body = r'''
 . "$TEST_DIR/functions"
@@ -63,7 +62,7 @@ test "$(umask)" = 0022
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             source = (ROOT / 'synology/scripts/real-start-stop-status').read_text()
-            (work / 'functions').write_text(source.split('\ncase "${1:-}" in\n')[0])
+            (work / 'functions').write_text(self._definitions(source))
             (work / 'etc').mkdir()
             env = dict(os.environ, TEST_DIR=tmp, SYNOPKG_PKGDEST=tmp,
                        SYNOPKG_PKGETC=str(work / 'etc'), SYNOPKG_PKGVAR=tmp)
@@ -188,15 +187,22 @@ cp "$FAKE_ELF" app/bin/tad-module
         # 函数级测试关注 ensure_cfg/预检等逻辑及其诊断内容,统一把诊断落点
         # 固定为文件(DIAG_SINK=file),root/非 root 宿主断言一致;落点本身
         # 按 euid 的生产语义由 test_entry_*_root_diag_* 入口回归覆盖。
-        return source_text.split('\ncase "${1:-}" in\n')[0] + '\nDIAG_SINK=file\n'
+        # ROOT_ETC 常量同样替换进 $TEST_DIR/rootetc(不触碰宿主 /var/lib)。
+        defs = source_text.split('\ncase "${1:-}" in\n')[0]
+        const = 'ROOT_ETC="/var/lib/tad-module"'
+        assert defs.count(const) == 1, 'ROOT_ETC 常量行必须恰有一处'
+        defs = defs.replace(const, 'ROOT_ETC="${TEST_DIR:?}/rootetc"; mkdir -p "${ROOT_ETC}"', 1)
+        return defs + '\nDIAG_SINK=file\n'
 
     def _sandbox_run_dirs(self, script_copy, work):
-        # luodaoyi review #40:PID/日志在 root 控制的运行目录。测试副本把
-        # RUN_DIR/LOG_DIR 两个常量行(各恰一处)替换到用例私有目录,其余
+        # luodaoyi review #40:PID/日志/正式配置与凭据在 root 控制目录。测试
+        # 副本把 RUN_DIR/LOG_DIR/ROOT_ETC 常量行(各恰一处)替换到用例私有目录
+        # (绝不触碰宿主 /run、/var/log、/var/lib),其余
         # 逻辑仍走真实脚本;生产文件不动。
         text = script_copy.read_text()
         for const, sub in (('RUN_DIR="/run/tad-module"', 'run'),
-                           ('LOG_DIR="/var/log/tad-module"', 'log')):
+                           ('LOG_DIR="/var/log/tad-module"', 'log'),
+                           ('ROOT_ETC="/var/lib/tad-module"', 'rootetc')):
             self.assertEqual(text.count(const), 1, f'生产脚本 {const} 常量行必须恰有一处')
             text = text.replace(const, const.split('=')[0] + '="' + self._shpath(work / sub) + '"', 1)
         script_copy.write_text(text)
@@ -459,8 +465,8 @@ int main(int argc, char **argv) {
     /* 非 serve 子命令(publish/init 等脚本内部调用)立即退出,不常驻 */
     if (argc < 2 || strcmp(argv[1], "serve") != 0) {
         if (argc >= 2 && strcmp(argv[1], "publish") == 0 && argc >= 4) {
-            /* 模拟真实 publish 语义:目标已存在即失败(EEXIST) */
-            return access(argv[3], F_OK) == 0 ? 17 : 0;
+            /* 与后端 publish 同语义:link(2) no-replace,目标存在即 EEXIST 失败 */
+            return link(argv[2], argv[3]) == 0 ? 0 : 17;
         }
         return 0;
     }
@@ -511,84 +517,6 @@ int main(int argc, char **argv) {
         except OSError:
             pass
 
-    def test_existing_cfg_sourced_once_per_start(self):
-        # luodaoyi R17:已有配置在一次启动中只读一次——脚本顶部已 source
-        # CFG_FILE,start 的 ensure_cfg 之后不得再 source(非幂等语句会被
-        # 执行两遍)。用临时配置写本用例私有计数文件断言恰一次;不碰宿主配置。
-        if not Path('/proc/self/stat').exists():
-            self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            (work / 'etc').mkdir()
-            (work / 'var').mkdir()
-            pkg_bin = work / 'bin'
-            pkg_bin.mkdir()
-            counter = work / 'cfg-sourced.count'
-            rm_marker = work / 'cfg-rm.marker'
-            # cfg 含非幂等语句:每 source 一次 counter+1;剥计数文件模拟
-            # 非幂等副作用(第二次 source 才可见)
-            cfg_text = (
-                'if [ -f "' + self._shpath(counter) + '" ]; then\n'
-                '  _n=$(cat "' + self._shpath(counter) + '")\n'
-                'else\n'
-                '  _n=0\n'
-                'fi\n'
-                'printf "%s\\n" "$((_n + 1))" > "' + self._shpath(counter) + '"\n'
-                'rm -f "' + self._shpath(rm_marker) + '"\n'
-                'HTTP_ADDR="127.0.0.1:8123"\n'
-                'IT87_FORCE_ID=""\n'
-            )
-            (work / 'etc/tad-module.cfg').write_text(cfg_text)
-            rm_marker.write_text('')  # 首次 source 会删掉它
-            # mock daemon ELF(R18③:统一 QUIT 协作 mock)
-            self._build_mock_daemon(pkg_bin / 'tad-module')
-            # 脚本副本:只替换 NGINX_CONF_DIR 常量进私有目录(R14 手法)
-            real_text = self.REAL.read_text()
-            old_line = 'NGINX_CONF_DIR="/usr/local/etc/nginx/conf.d"'
-            new_line = 'NGINX_CONF_DIR="' + self._shpath(work / 'nginx-conf.d') + '"'
-            self.assertEqual(real_text.count(old_line), 1)
-            script_copy = work / 'real-start-stop-status-test'
-            script_copy.write_text(real_text.replace(old_line, new_line, 1))
-            self._sandbox_run_dirs(script_copy, work)
-            script_copy.chmod(0o755)
-            stub_env = self._postinst_env(work)
-            stubs = work / 'bin-stubs'
-            netstat_stub = stubs / 'netstat'
-            netstat_stub.write_text('#!/bin/sh\nexit 0\n')  # 无占用,放行
-            netstat_stub.chmod(0o755)
-            nginx_stub = stubs / 'nginx'
-            nginx_stub.write_text('#!/bin/sh\nexit 0\n')
-            nginx_stub.chmod(0o755)
-            systemctl_stub = stubs / 'systemctl'
-            systemctl_stub.write_text('#!/bin/sh\nexit 0\n')
-            systemctl_stub.chmod(0o755)
-            quit_file = work / 'mock-daemon.quit'
-            capture_file = work / 'captured-http'
-            # luodaoyi R19②:QUIT/CAPTURE 显式绑定本用例私有路径,不用继承值
-            env = dict(os.environ, TEST_DIR=self._shpath(tmp),
-                       SYNOPKG_PKGDEST=self._shpath(tmp),
-                       SYNOPKG_PKGETC=self._shpath(work / 'etc'),
-                       SYNOPKG_PKGVAR=self._shpath(work / 'var'),
-                       CAPTURE=self._shpath(capture_file),
-                       QUIT=self._shpath(quit_file))
-            run_env = {**env, **stub_env}
-            pidfile = work / 'run' / 'tad-module.pid'
-            try:
-                proc = subprocess.run(['sh', str(script_copy), 'start'], env=run_env,
-                                      capture_output=True, text=True, timeout=30)
-                self.assertEqual(proc.returncode, 0,
-                                 f'start 应成功,rc={proc.returncode} stderr={proc.stderr[-300:]!r}')
-                # 已有配置恰 source 一次(非幂等计数=1);预检/serve 生效
-                self.assertEqual(counter.read_text().strip(), '1',
-                                 f'已有配置必须只 source 一次,实际 counter={counter.read_text().strip()}')
-                self.assertEqual(capture_file.read_text() if capture_file.exists() else '',
-                                 '127.0.0.1:8123',
-                                 'serve 应按已有配置地址启动')
-            finally:
-                # luodaoyi R20②:QUIT 只发一次、收口在 finally,已就绪即验证回执
-                self._quit_wait_mock(quit_file, pidfile,
-                                     expect_ack=pidfile.exists())
-
     def _lifecycle_sandbox(self, work):
         # 正常启动全链路沙箱:真实 ELF mock daemon(无硬件)、脚本副本(nginx
         # 与 RUN_DIR/LOG_DIR 常量替换进私有目录)、PATH 替身(netstat 无占用、
@@ -623,6 +551,98 @@ int main(int argc, char **argv) {
     def _action(self, script_copy, env, action):
         return subprocess.run(['sh', str(script_copy), action], env=env,
                               capture_output=True, text=True, timeout=60)
+
+    def test_cfg_is_parsed_as_data_never_executed(self):
+        # luodaoyi review #40 配置边界:root 读取运行参数只走 parse_cfg_file,
+        # 绝不执行文件内容。①套件 etc 旧配置夹带 shell 语句 → 不执行、整文件
+        # 不导入,回落默认地址启动;②root 正式配置夹带语句 → 不执行、拒绝启动;
+        # ③合法旧格式(注释/双引号/单引号/CRLF/it87)→ 按值导入。
+        if not Path('/proc/self/stat').exists():
+            self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
+        for case in ('legacy-statements', 'formal-statements', 'legacy-valid'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                script_copy, env, quit_file = self._lifecycle_sandbox(work)
+                pwn = work / 'executed.marker'
+                hostile = ('# tad-module\n'
+                           'HTTP_ADDR="127.0.0.1:8231"\n'
+                           'touch "' + self._shpath(pwn) + '"\n'
+                           'IT87_FORCE_ID=""\n')
+                legacy = work / 'etc/tad-module.cfg'
+                if case == 'legacy-statements':
+                    legacy.write_text(hostile)
+                elif case == 'formal-statements':
+                    (work / 'rootetc').mkdir(mode=0o700)
+                    (work / 'rootetc/tad-module.cfg').write_text(hostile)
+                else:
+                    legacy.write_text("# 旧版注释\r\nHTTP_ADDR='127.0.0.1:08231'\r\n"
+                                      '  IT87_FORCE_ID="0x8620"  \r\n')
+                legacy_before = legacy.read_text() if legacy.exists() else None
+                pidfile = work / 'run' / 'tad-module.pid'
+                try:
+                    proc = self._action(script_copy, env, 'start')
+                    diag = self._start_diag(work, proc)
+                    capture = (work / 'captured-http').read_text() if (work / 'captured-http').exists() else ''
+                    self.assertFalse(pwn.exists(), f'{case}: 配置文件内容被执行了')
+                    if case == 'formal-statements':
+                        self.assertEqual(proc.returncode, 1, diag[-300:])
+                        self.assertIn('不是合法配置项', diag)
+                        self.assertEqual(capture, '', 'daemon 不得启动')
+                    else:
+                        self.assertEqual(proc.returncode, 0, diag[-300:])
+                        formal = (work / 'rootetc/tad-module.cfg').read_text()
+                        if case == 'legacy-statements':
+                            self.assertIn('不导入', diag)
+                            self.assertEqual(capture, '127.0.0.1:8123', '非法旧配置不得导入')
+                            self.assertIn('HTTP_ADDR="127.0.0.1:8123"\n', formal)
+                        else:
+                            self.assertEqual(capture, '127.0.0.1:8231', '合法旧配置按值导入')
+                            self.assertIn('HTTP_ADDR="127.0.0.1:8231"\n', formal)
+                            self.assertIn('IT87_FORCE_ID="0x8620"\n', formal)
+                    if legacy_before is not None:
+                        self.assertEqual(legacy.read_text(), legacy_before, 'root 不得改写旧配置')
+                finally:
+                    self._quit_wait_mock(quit_file, pidfile, expect_ack=pidfile.exists())
+
+    def test_legacy_config_and_credentials_upgrade_into_root_etc(self):
+        # 旧版升级回归:套件 etc 里有旧版 tad-module.cfg(独立端口)与 postinst
+        # 生成的 web-auth.json / initial-password.txt。首次 start:正式配置与
+        # 凭据落 root 控制目录(0700,文件 0600),原密码保留;etc 内容、权限、
+        # 文件集合均不被 root 改动;serve 用 root 目录的凭据与导入的地址。
+        if not Path('/proc/self/stat').exists():
+            self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            script_copy, env, quit_file = self._lifecycle_sandbox(work)
+            etc = work / 'etc'
+            (etc / 'tad-module.cfg').write_text(
+                '# tad-module（DSM 版）运行参数；修改后重启套件生效\n'
+                'HTTP_ADDR="0.0.0.0:8231"\n'
+                '# it87 探测参数\n'
+                'IT87_FORCE_ID=""\n')
+            auth_line = '{"username":"admin","password":"Abc123LegacyPw456Def789X"}\n'
+            (etc / 'web-auth.json').write_text(auth_line)
+            (etc / 'initial-password.txt').write_text('Abc123LegacyPw456Def789X\n')
+            for f in etc.iterdir():
+                f.chmod(0o640)
+            before = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_mtime_ns) for f in etc.iterdir()}
+            pidfile = work / 'run' / 'tad-module.pid'
+            try:
+                proc = self._action(script_copy, env, 'start')
+                self.assertEqual(proc.returncode, 0, self._start_diag(work, proc)[-400:])
+                self.assertEqual((work / 'captured-http').read_text(), '0.0.0.0:8231')
+                rootetc = work / 'rootetc'
+                self.assertEqual(rootetc.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(rootetc.stat().st_uid, os.geteuid())
+                self.assertIn('HTTP_ADDR="0.0.0.0:8231"\n', (rootetc / 'tad-module.cfg').read_text())
+                self.assertEqual((rootetc / 'web-auth.json').read_text(), auth_line, '旧密码须原样导入')
+                self.assertEqual((rootetc / 'initial-password.txt').read_text(), 'Abc123LegacyPw456Def789X\n')
+                for name in ('tad-module.cfg', 'web-auth.json', 'initial-password.txt'):
+                    self.assertEqual((rootetc / name).stat().st_mode & 0o777, 0o600, name)
+                after = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_mtime_ns) for f in etc.iterdir()}
+                self.assertEqual(after, before, 'root 不得在套件 etc 生成、改权限或覆盖文件')
+            finally:
+                self._quit_wait_mock(quit_file, pidfile, expect_ack=pidfile.exists())
 
     def test_daemon_pid_and_log_in_trusted_run_dirs_full_lifecycle(self):
         # luodaoyi review #40:root 不得在套件用户可写的 var 打开守护进程日志
@@ -673,11 +693,11 @@ int main(int argc, char **argv) {
                 self._quit_wait_mock(quit_file, pidfile, expect_ack=False)
 
     def test_untrusted_run_dirs_refuse_start_and_are_not_touched(self):
-        # 运行目录被预置为符号链接或组可写:start 拒绝(rc=1、原因可见、
+        # 运行/配置目录(run、log、ROOT_ETC)被预置为符号链接或组可写:start 拒绝(rc=1、原因可见、
         # daemon 未启动);status/stop 不读、不删链接目标里的文件。
         if not Path('/proc/self/stat').exists():
             self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
-        for case in ('run-symlink', 'log-group-writable'):
+        for case in ('run-symlink', 'log-group-writable', 'rootetc-symlink', 'rootetc-group-writable'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 script_copy, env, quit_file = self._lifecycle_sandbox(work)
@@ -687,6 +707,11 @@ int main(int argc, char **argv) {
                 victim.write_text('1 1 1\n')
                 if case == 'run-symlink':
                     (work / 'run').symlink_to(elsewhere, target_is_directory=True)
+                elif case == 'rootetc-symlink':
+                    (work / 'rootetc').symlink_to(elsewhere, target_is_directory=True)
+                elif case == 'rootetc-group-writable':
+                    (work / 'rootetc').mkdir()
+                    os.chmod(work / 'rootetc', 0o770)
                 else:
                     (work / 'log').mkdir()
                     os.chmod(work / 'log', 0o775)
@@ -699,6 +724,12 @@ int main(int argc, char **argv) {
                     self.assertEqual(self._action(script_copy, env, 'status').returncode, 1)
                     self.assertEqual(self._action(script_copy, env, 'stop').returncode, 0)
                     self.assertEqual(victim.read_text(), '1 1 1\n', '不得改动链接目标内的文件')
+                    self.assertEqual(sorted(f.name for f in elsewhere.iterdir()), ['tad-module.pid'],
+                                     '不得在链接目标内生成配置/凭据')
+                    if case.startswith('rootetc'):
+                        self.assertEqual([f.name for f in (work / 'rootetc').iterdir()
+                                          if f.name != 'tad-module.pid'], [],
+                                         '不可信配置目录内不得生成任何文件')
                     self.assertFalse((work / 'log' / 'tad-module.log').exists())
                 finally:
                     self._quit_wait_mock(quit_file, work / 'run' / 'tad-module.pid')
@@ -738,7 +769,7 @@ int main(int argc, char **argv) {
             real_rm = shutil.which('rm')
             qrm = "'" + str(Path(real_rm).resolve()).replace(chr(92), '/') + "'"
             qrace = "'" + self._shpath(race_cfg) + "'"
-            qdst = "'" + self._shpath(work / 'etc/tad-module.cfg') + "'"
+            qdst = "'" + self._shpath(work / 'rootetc/tad-module.cfg') + "'"
             rm_marker = self._shpath(work / 'race-published.marker')
             stub_body = (
                 'if [ ! -e ' + rm_marker + ' ]; then '
@@ -818,7 +849,8 @@ int main(int argc, char **argv) {
                     # (发布被真实调用),同时 mock ELF 必须留在 BIN 原路径:
                     # daemon_pid 校验 /proc/<pid>/exe==BIN,wrapper exec 到
                     # 别名会改变 exe 身份导致就绪探测误判失败。
-                    (work / 'etc/tad-module.cfg').mkdir()
+                    (work / 'rootetc').mkdir(mode=0o700)
+                    (work / 'rootetc/tad-module.cfg').mkdir()
                 # inject == 'chmod-fail':chmod 替身仅对 cfg tmp 返回 1,
                 # 触发 ensure_cfg 的 chmod 失败提前 return 路径;mock ELF
                 # 不动,发布路径不被拦截(走不到)。
@@ -836,7 +868,7 @@ int main(int argc, char **argv) {
                     # chmod 替身:仅对 cfg tmp 返回 1,其余转交真身
                     real_chmod = shutil.which('chmod')
                     qc = "'" + str(Path(real_chmod).resolve()).replace(chr(92), '/') + "'"
-                    qtmp = "'" + self._shpath(work / 'etc/tad-module.cfg.tmp') + "'"
+                    qtmp = "'" + self._shpath(work / 'rootetc/tad-module.cfg.tmp') + "'"
                     self._inject_postinst_stub(
                         work, 'chmod',
                         'case "$2" in ' + qtmp + '*) exit 1 ;; esac' + chr(10) +
@@ -939,41 +971,8 @@ int main(int argc, char **argv) {
                 # 通知文件($QUIT),看到即删文件作回执并退出——finally 只发
                 # 通知+有界等待回执,不向任何 PID 发信号、不扫进程表;
                 # alarm(120) 仅兜底(测试崩溃等极端情形)。
-                mock_src = work / 'mock-daemon.c'
-                mock_src.write_text(r'''
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    alarm(120);
-    const char *cap = getenv("CAPTURE");
-    const char *quit = getenv("QUIT");
-    for (int i = 1; i < argc - 1; i++) {
-        if (strcmp(argv[i], "--http") == 0 && cap) {
-            FILE *f = fopen(cap, "w");
-            if (f) { fputs(argv[i + 1], f); fclose(f); }
-        }
-    }
-    for (;;) {
-        if (quit && access(quit, F_OK) == 0) {
-            unlink(quit);   /* 删除通知文件 = 退出回执 */
-            return 0;
-        }
-        usleep(50000);      /* 50ms 轮询 */
-    }
-}
-''')
                 mock_bin = pkg_bin / 'tad-module'
-                cc = shutil.which('cc') or shutil.which('gcc')
-                if not cc:
-                    self.skipTest('容器无 C 编译器,mock daemon 需要 ELF')
-                import subprocess as _sp
-                _r = _sp.run([cc, '-o', str(mock_bin), str(mock_src)],
-                             capture_output=True, text=True, timeout=60)
-                if _r.returncode != 0:
-                    self.fail(f'mock daemon 编译失败: {_r.stderr[-300:]}')
-                mock_bin.chmod(0o755)
+                self._build_mock_daemon(mock_bin)
                 env = dict(os.environ, TEST_DIR=self._shpath(tmp),
                            SYNOPKG_PKGDEST=self._shpath(tmp),
                            SYNOPKG_PKGETC=self._shpath(work / 'etc'),
@@ -1013,9 +1012,11 @@ int main(int argc, char **argv) {
                             self.fail(f'场景{idx}: 正向场景应放行,rc={proc.returncode} stderr={proc.stderr!r} log={startup_log[-500:]!r}')
                         self.assertEqual(capture, final_addr,
                                          f'场景{idx}: serve 应收到迁移后地址 {final_addr},实际 {capture!r}')
-                        self.assertTrue(
-                            (work / 'etc/tad-module.cfg').read_text().startswith('HTTP_ADDR="' + final_addr + '"'),
-                            f'场景{idx}: 迁移应写回 cfg')
+                        self.assertIn('HTTP_ADDR="' + final_addr + '"\n',
+                                      (work / 'rootetc/tad-module.cfg').read_text(),
+                                      f'场景{idx}: 迁移应写回 root 正式 cfg')
+                        self.assertEqual((work / 'etc/tad-module.cfg').read_text(), cfg_text,
+                                         f'场景{idx}: root 不得改写套件 etc 里的旧配置')
                     else:
                         # luodaoyi R13:负向场景三重断言——退出码 1、诊断落盘、
                         # 无守护进程启动(不能只靠"没捕获到参数")
@@ -1148,7 +1149,7 @@ CFG_FILE="$TEST_DIR/etc/tad-module.cfg"
 STARTUP_LOG="$TEST_DIR/var/startup-debug.log"
 ensure_cfg
 grep -Fqx 'HTTP_ADDR="127.0.0.1:8231"' "$CFG_FILE"
-test ! -e "$TEST_DIR/var/wizard-install.env"
+test -f "$TEST_DIR/var/wizard-install.env"
 '''
             subprocess.run(['sh', '-ec', body], env=env, check=True, timeout=15)
 
@@ -1297,7 +1298,7 @@ CFG_FILE="$TEST_DIR/etc/tad-module.cfg"
 STARTUP_LOG="$TEST_DIR/var/startup-debug.log"
 ensure_cfg
 grep -Fqx 'HTTP_ADDR="127.0.0.1:9101"' "$CFG_FILE" || exit 87
-test ! -e "$TEST_DIR/var/wizard-install.env" || exit 88
+test -f "$TEST_DIR/var/wizard-install.env" || exit 88
 # 无残 tmp(ensure_cfg 在 etc 下创建 tad-module.cfg.tmp.*,提交后已消费;
 # glob 无匹配返回非 0=通过)
 for _f in "$TEST_DIR"/etc/tad-module.cfg.tmp.*; do
@@ -1363,7 +1364,7 @@ CFG_FILE="$TEST_DIR/etc/tad-module.cfg"
 STARTUP_LOG="$TEST_DIR/var/startup-debug.log"
 ensure_cfg
 grep -Fqx 'HTTP_ADDR="127.0.0.1:9201"' "$CFG_FILE" || exit 95
-test ! -e "$TEST_DIR/var/wizard-install.env" || exit 96
+test -f "$TEST_DIR/var/wizard-install.env" || exit 96
 exit 0
 """
             subprocess.run(['sh', '-ec', body_retry], env=env, check=True, timeout=15)
@@ -1450,7 +1451,7 @@ CFG_FILE="$TEST_DIR/etc/tad-module.cfg"
 STARTUP_LOG="$TEST_DIR/var/startup-debug.log"
 ensure_cfg
 grep -Fqx 'HTTP_ADDR="127.0.0.1:9301"' "$CFG_FILE" || exit 100
-test ! -e "$TEST_DIR/var/wizard-install.env" || exit 101
+test -f "$TEST_DIR/var/wizard-install.env" || exit 101
 exit 0
 """
                 retry_env = {k: v for k, v in env.items() if k != 'PATH'}
@@ -1590,7 +1591,7 @@ exit 0
                         'STARTUP_LOG="$TEST_DIR/var/startup-debug.log"\n'
                         'ensure_cfg\n'
                         'grep -Fqx \'HTTP_ADDR="127.0.0.1:9401"\' "$CFG_FILE" || exit 102\n'
-                        'test ! -e "$TEST_DIR/var/wizard-install.env" || exit 103\n'
+                        'test -f "$TEST_DIR/var/wizard-install.env" || exit 103\n'
                         'exit 0\n'
                     )
                     # 恢复段 PATH 不得含故障替身目录(stubs):否则 ensure_cfg
@@ -1767,7 +1768,7 @@ exit 0
                 'STARTUP_LOG="$TEST_DIR/var/startup-debug.log"\n'
                 'ensure_cfg\n'
                 'grep -Fqx \'HTTP_ADDR="127.0.0.1:9601"\' "$CFG_FILE" || exit 109\n'
-                'test ! -e "$TEST_DIR/var/wizard-install.env" || exit 110\n'
+                'test -f "$TEST_DIR/var/wizard-install.env" || exit 110\n'
                 'exit 0\n'
             )
             subprocess.run(['sh', '-ec', body], env=clean_env, check=True, timeout=15)
@@ -2126,6 +2127,9 @@ exit 0
         for name in ('start-stop-status', 'real-start-stop-status'):
             shutil.copyfile(ROOT / 'synology/scripts' / name, scripts / name)
             (scripts / name).chmod(0o755)
+        # 运行/配置目录常量替换进沙箱:不触碰宿主 /run、/var/log、/var/lib
+        # (宿主 /var/log 组可写时父目录校验会拒绝,也与本用例无关)
+        self._sandbox_run_dirs(scripts / 'real-start-stop-status', work)
         (work / 'etc').mkdir()
         (work / 'etc/tad-module.cfg').write_text('HTTP_ADDR="127.0.0.1:8123"\nIT87_FORCE_ID=""\n')
         (work / 'var').mkdir()

@@ -100,21 +100,14 @@ if [ "${FRESH_INSTALL}" = "1" ]; then
 fi
 log "fans step done"
 
-# Web 认证凭据：首次安装生成随机密码（Basic 认证）。
-# 写不进(root 属主的 etc 等)不阻断安装——独立端口模式启动时服务脚本
-# 会自动补生成;桌面嵌入模式根本用不到它。
-if [ ! -f "${PKG_ETC}/web-auth.json" ]; then
-  PASSWORD="$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 24)"
-  if printf '{"username":"admin","password":"%s"}\n' "${PASSWORD}" > "${PKG_ETC}/web-auth.json" 2>/dev/null; then
-    printf '%s\n' "${PASSWORD}" > "${PKG_ETC}/initial-password.txt" 2>/dev/null || true
-    chmod 600 "${PKG_ETC}/web-auth.json" "${PKG_ETC}/initial-password.txt" 2>/dev/null || true
-  else
-    log "etc 不可写,凭据生成顺延到首次 root 启动"
-  fi
-fi
-log "auth step done"
+# Web 认证凭据不再由安装侧生成(luodaoyi review #40 配置边界):凭据属于
+# root 写入的正式文件,由服务脚本在 root 控制目录(/var/lib/tad-module)按需
+# 生成;安装侧只交接普通设置(下方 tad-module.cfg 的向导选值)。升级保留的
+# 旧 etc/web-auth.json 由服务脚本按固定格式只读导入,原密码不变。
 
-# 运行参数默认值：写进套件自己的 etc/（DSM 升级同样保留）。
+# 运行参数交接：向导选值写进套件自己的 etc/tad-module.cfg（套件用户的普通
+# 设置）。首次 root 启动时服务脚本只按数据解析导入到 root 控制目录的正式
+# 配置，此后以正式配置为准（root 不执行、不改写本文件）。
 # 真机教训：/usr/local 在部分 DSM/RR 系统上不可写（postinst 曾死在这里），
 # 一律不碰 /usr/local；写不进时同样顺延（启动脚本会按需自愈）。
 log "cfg step: begin"
@@ -179,7 +172,8 @@ if [ ! -f "${CFG_FILE}" ]; then
     if {
       echo "# tad-module（DSM 版）运行参数；修改后重启套件生效"
       echo "# 桌面嵌入模式：只监听本机回环，由 DSM nginx 反代 /webman/3rdparty/tad-module/ 提供，鉴权走 DSM 登录"
-      echo "# 独立端口模式：0.0.0.0:端口 对外监听（启动时会自动生成 Basic 凭据，见 etc/initial-password.txt）"
+      echo "# 独立端口模式：0.0.0.0:端口 对外监听（启动时自动生成 Basic 凭据，见 /var/lib/tad-module/initial-password.txt）"
+      echo "# 本文件仅作安装交接：首次启动导入 /var/lib/tad-module/tad-module.cfg，之后请改那里"
       echo "HTTP_ADDR=\"${WIZ_HTTP_ADDR}\""
       echo "# it87 探测参数（仅当系统自带 it87 模块时生效，如 force_id=\"IT8620E\"）"
       echo 'IT87_FORCE_ID=""'

@@ -68,7 +68,8 @@ tad-module；换端口/参数见下节「运行参数」。
    是启动失败的最常见原因。
 2. **访问方式与端口**——可选「桌面嵌入模式（推荐，仅回环 + DSM 登录鉴权）」
    或「独立端口模式（0.0.0.0 对外监听，自动生成 Basic 凭据）」，并填写端口号
-   （默认 8123）。选值在 postinst 落盘到 `etc/tad-module.cfg` 的 `HTTP_ADDR`；
+   （默认 8123）。选值在 postinst 落盘到 `etc/tad-module.cfg` 的 `HTTP_ADDR`
+   作为交接，首次启动由服务脚本只读导入到正式配置 `/var/lib/tad-module/tad-module.cfg`；
    升级时向导不再出现，已有 cfg 一律保留。端口被占用时启动会被预检拦下并在
    `var/startup-debug.log` 给出处置提示（改 cfg 端口后重启套件即可）。
 
@@ -99,7 +100,7 @@ tad-module；换端口/参数见下节「运行参数」。
    才重新校验。不会因持续请求延长缓存期限。注册表字段语义来自 DSM 7.3.2
    实测，缺失、畸形或未知取值不作为授权依据；CGI 兜底也失败则拒绝；
 2. **反代共享密钥**：nginx 与守护进程之间用 root-only 随机 token
-   （`etc/proxy-token`）标识来源，无密钥的直连请求（含本机进程）一律 403；
+   （`/var/lib/tad-module/proxy-token`）标识来源，无密钥的直连请求（含本机进程）一律 403；
    客户端自带的 `X-Trim-Isadmin` 头在 TCP 路径上先被剥除，管理员身份只能由
    后端校验后注入；
 3. **同源防护**：非幂等请求校验 Origin/Referer（null/畸形/非 http(s)/端口
@@ -109,9 +110,9 @@ tad-module；换端口/参数见下节「运行参数」。
 校验通过才 reload），不留残留入口。
 
 若想绕开 DSM 直接访问（如给手机浏览器用）：把
-`<安装卷>/@appstore/tad-module/etc/tad-module.cfg` 的 `HTTP_ADDR` 改成
+`/var/lib/tad-module/tad-module.cfg` 的 `HTTP_ADDR` 改成
 `0.0.0.0:8123` 后重启套件——启动脚本检测到非回环监听会**自动生成 Basic
-凭据**（`etc/web-auth.json` + `initial-password.txt`），没有凭据文件时守护
+凭据**（`/var/lib/tad-module/web-auth.json` + `initial-password.txt`），没有凭据文件时守护
 进程拒绝非回环启动（fail-closed）。跨站写请求有 Origin/Referer 同源防护。
 **注意：此模式未启用 TLS，Basic 凭据以明文传输，仅建议受信内网使用；更稳妥
 的方式是保持默认回环监听、经 HTTPS 的 DSM 入口访问。**
@@ -119,12 +120,15 @@ DSM 防火墙开启时，此模式需放行 TCP 8123。
 
 ## 运行参数
 
-`<安装卷>/@appstore/tad-module/etc/tad-module.cfg`（升级不覆盖，改后重启套件；
-真机教训：DSM/RR 上 `/usr/local` 不保证可写，运行参数一律放套件 etc/ 内）：
+正式配置 `/var/lib/tad-module/tad-module.cfg`（root 控制目录 0700，升级不覆盖，
+改后重启套件）。套件 etc/ 对套件用户可写，root 不在其中生成或改写文件；
+旧版 `etc/tad-module.cfg` 与 `etc/web-auth.json` 仅在首次启动时按数据只读导入。
+该文件**只按数据解析**：仅接受下面两项赋值、注释与空行，其他任何语句都会让
+启动失败（不会被执行）：
 
 ```sh
 HTTP_ADDR="127.0.0.1:8123"  # 默认仅本机；改为 0.0.0.0:8123 启用 Basic 直连
-IT87_FORCE_ID=""      # 仅当系统自带 it87 模块时生效，如 force_id="IT8620E"
+IT87_FORCE_ID=""      # 仅当系统自带 it87 模块时生效；字母数字，如 0x8620
 ```
 
 ## it87 风扇驱动（DSM 特有）
@@ -147,11 +151,15 @@ DSM 没有 DKMS 工具链，本套件不会编译内核模块。驱动来源（�
 <安装卷>/@appstore/tad-module/      # 套件载荷
 ├── bin/tad-module                  # Go 后端（与主线同源，root 经 SPM 运行）
 ├── ui/static/                      # Web 界面 + ui/tad-module 主面板入口
-├── etc/                            # config.json、web-auth.json、initial-password.txt、tad-module.cfg
+├── etc/                            # config.json；tad-module.cfg（安装交接，首次启动导入）
 └── scripts/                        # start-stop-status 薄壳 / real-start-stop-status / 安装器脚本
 
 <安装卷>/@appdata/tad-module/       # 运行数据（升级保留）
-├── original-state.json、history.db、tad-module.log、tad-module.pid
+├── original-state.json、history.db
+
+/var/lib/tad-module/                # root 控制（0700）：tad-module.cfg、web-auth.json、initial-password.txt、proxy-token
+/run/tad-module/tad-module.pid      # root 控制运行目录
+/var/log/tad-module/tad-module.log  # root 控制日志目录（套件中心「日志」返回此路径）
 ```
 
 卸载时 `preuninst` 先优雅停服务（守护进程 SIGTERM 退出前恢复功耗/风扇原始
