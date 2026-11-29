@@ -108,11 +108,13 @@ test "$(wc -l < "$TEST_DIR/reloads")" -eq 2
                 pid_line = {'zero': '0 456 boot-A', 'negative': '-1 456 boot-A',
                             'text': 'oops 456 boot-A', 'legacy': '123',
                             'reused': '123 999 boot-A', 'reboot': '123 456 boot-B'}.get(scenario, '123 456 boot-A')
-                (work / 'var/tad-module.pid').write_text(pid_line + '\n')
+                (work / 'run').mkdir(mode=0o755)
+                (work / 'run/tad-module.pid').write_text(pid_line + '\n')
                 source = (ROOT / 'synology/scripts/real-start-stop-status').read_text()
                 # Test-only replacement: all process files point into this temporary tree.
                 source = source.replace('/proc/', str(work / 'proc') + '/')
                 (work / 'service').write_text(source)
+                self._sandbox_run_dirs(work / 'service', work)
                 env = dict(os.environ, TEST_DIR=tmp, SCENARIO=scenario, SYNOPKG_PKGDEST=tmp,
                            SYNOPKG_PKGETC=tmp, SYNOPKG_PKGVAR=str(work / 'var'))
                 body = r'''
@@ -187,6 +189,17 @@ cp "$FAKE_ELF" app/bin/tad-module
         # 固定为文件(DIAG_SINK=file),root/非 root 宿主断言一致;落点本身
         # 按 euid 的生产语义由 test_entry_*_root_diag_* 入口回归覆盖。
         return source_text.split('\ncase "${1:-}" in\n')[0] + '\nDIAG_SINK=file\n'
+
+    def _sandbox_run_dirs(self, script_copy, work):
+        # luodaoyi review #40:PID/日志在 root 控制的运行目录。测试副本把
+        # RUN_DIR/LOG_DIR 两个常量行(各恰一处)替换到用例私有目录,其余
+        # 逻辑仍走真实脚本;生产文件不动。
+        text = script_copy.read_text()
+        for const, sub in (('RUN_DIR="/run/tad-module"', 'run'),
+                           ('LOG_DIR="/var/log/tad-module"', 'log')):
+            self.assertEqual(text.count(const), 1, f'生产脚本 {const} 常量行必须恰有一处')
+            text = text.replace(const, const.split('=')[0] + '="' + self._shpath(work / sub) + '"', 1)
+        script_copy.write_text(text)
 
     @staticmethod
     def _start_diag(work, proc):
@@ -536,6 +549,7 @@ int main(int argc, char **argv) {
             self.assertEqual(real_text.count(old_line), 1)
             script_copy = work / 'real-start-stop-status-test'
             script_copy.write_text(real_text.replace(old_line, new_line, 1))
+            self._sandbox_run_dirs(script_copy, work)
             script_copy.chmod(0o755)
             stub_env = self._postinst_env(work)
             stubs = work / 'bin-stubs'
@@ -558,7 +572,7 @@ int main(int argc, char **argv) {
                        CAPTURE=self._shpath(capture_file),
                        QUIT=self._shpath(quit_file))
             run_env = {**env, **stub_env}
-            pidfile = work / 'var' / 'tad-module.pid'
+            pidfile = work / 'run' / 'tad-module.pid'
             try:
                 proc = subprocess.run(['sh', str(script_copy), 'start'], env=run_env,
                                       capture_output=True, text=True, timeout=30)
@@ -574,6 +588,120 @@ int main(int argc, char **argv) {
                 # luodaoyi R20②:QUIT 只发一次、收口在 finally,已就绪即验证回执
                 self._quit_wait_mock(quit_file, pidfile,
                                      expect_ack=pidfile.exists())
+
+    def _lifecycle_sandbox(self, work):
+        # 正常启动全链路沙箱:真实 ELF mock daemon(无硬件)、脚本副本(nginx
+        # 与 RUN_DIR/LOG_DIR 常量替换进私有目录)、PATH 替身(netstat 无占用、
+        # nginx/systemctl 放行、modprobe 记录)。
+        (work / 'etc').mkdir()
+        (work / 'var').mkdir()
+        (work / 'bin').mkdir()
+        (work / 'etc/tad-module.cfg').write_text('HTTP_ADDR="127.0.0.1:8123"\nIT87_FORCE_ID=""\n')
+        self._build_mock_daemon(work / 'bin/tad-module')
+        real_text = self.REAL.read_text()
+        old_line = 'NGINX_CONF_DIR="/usr/local/etc/nginx/conf.d"'
+        self.assertEqual(real_text.count(old_line), 1)
+        script_copy = work / 'real-start-stop-status-test'
+        script_copy.write_text(real_text.replace(
+            old_line, 'NGINX_CONF_DIR="' + self._shpath(work / 'nginx-conf.d') + '"', 1))
+        self._sandbox_run_dirs(script_copy, work)
+        script_copy.chmod(0o755)
+        stub_env = self._postinst_env(work)
+        stubs = work / 'bin-stubs'
+        for name in ('netstat', 'nginx', 'systemctl'):
+            (stubs / name).write_text('#!/bin/sh\nexit 0\n')
+            (stubs / name).chmod(0o755)
+        quit_file = work / 'mock-daemon.quit'
+        env = dict(os.environ, TEST_DIR=self._shpath(work),
+                   SYNOPKG_PKGDEST=self._shpath(work),
+                   SYNOPKG_PKGETC=self._shpath(work / 'etc'),
+                   SYNOPKG_PKGVAR=self._shpath(work / 'var'),
+                   CAPTURE=self._shpath(work / 'captured-http'),
+                   QUIT=self._shpath(quit_file))
+        return script_copy, {**env, **stub_env}, quit_file
+
+    def _action(self, script_copy, env, action):
+        return subprocess.run(['sh', str(script_copy), action], env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_daemon_pid_and_log_in_trusted_run_dirs_full_lifecycle(self):
+        # luodaoyi review #40:root 不得在套件用户可写的 var 打开守护进程日志
+        # 或写 PID。正常 start→status→log→stop→status 全链路(mock daemon,
+        # 无硬件):PID/日志落 root 控制的运行目录(属主=运行者、组/其他不可写),
+        # var 不出现这两个文件;log 返回真实日志路径;stop 清理 PID 且进程退出。
+        if not Path('/proc/self/stat').exists():
+            self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            script_copy, env, quit_file = self._lifecycle_sandbox(work)
+            pidfile = work / 'run' / 'tad-module.pid'
+            logfile = work / 'log' / 'tad-module.log'
+            daemon = None
+            try:
+                proc = self._action(script_copy, env, 'start')
+                self.assertEqual(proc.returncode, 0, f'start 应成功: {self._start_diag(work, proc)[-400:]!r}')
+                for d in (work / 'run', work / 'log'):
+                    self.assertTrue(d.is_dir(), f'{d.name} 运行目录应由 start 创建')
+                    st = d.stat()
+                    self.assertFalse(d.is_symlink())
+                    self.assertEqual(st.st_uid, os.geteuid(), f'{d.name} 属主须为运行者')
+                    self.assertEqual(st.st_mode & 0o022, 0, f'{d.name} 组/其他不可写')
+                self.assertTrue(pidfile.is_file(), 'PID 应写入运行目录')
+                self.assertTrue(logfile.is_file(), '守护进程日志应写入日志目录')
+                daemon = int(pidfile.read_text().split()[0])
+                self.assertTrue(Path(f'/proc/{daemon}').exists())
+                for name in ('tad-module.pid', 'tad-module.log'):
+                    self.assertFalse((work / 'var' / name).exists(), f'var 不得出现 {name}')
+                self.assertEqual(self._action(script_copy, env, 'status').returncode, 0, 'status 应报运行中')
+                log = self._action(script_copy, env, 'log')
+                self.assertEqual(log.returncode, 0)
+                self.assertEqual(log.stdout.strip(), self._shpath(logfile), 'log 动作须返回真实日志路径')
+                stop = self._action(script_copy, env, 'stop')
+                self.assertEqual(stop.returncode, 0, stop.stderr)
+                self.assertFalse(pidfile.exists(), 'stop 须清理 PID 文件')
+                deadline = time.monotonic() + 5.0
+                while Path(f'/proc/{daemon}').exists() and time.monotonic() < deadline:
+                    try:
+                        if Path(f'/proc/{daemon}/stat').read_text().split(') ')[1].startswith('Z'):
+                            break  # 已退出待回收(父进程是已结束的脚本)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(self._action(script_copy, env, 'status').returncode, 1, 'stop 后 status 应报未运行')
+                self.assertTrue(logfile.is_file(), 'stop 不删日志')
+            finally:
+                self._quit_wait_mock(quit_file, pidfile, expect_ack=False)
+
+    def test_untrusted_run_dirs_refuse_start_and_are_not_touched(self):
+        # 运行目录被预置为符号链接或组可写:start 拒绝(rc=1、原因可见、
+        # daemon 未启动);status/stop 不读、不删链接目标里的文件。
+        if not Path('/proc/self/stat').exists():
+            self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
+        for case in ('run-symlink', 'log-group-writable'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                script_copy, env, quit_file = self._lifecycle_sandbox(work)
+                elsewhere = work / 'elsewhere'
+                elsewhere.mkdir()
+                victim = elsewhere / 'tad-module.pid'
+                victim.write_text('1 1 1\n')
+                if case == 'run-symlink':
+                    (work / 'run').symlink_to(elsewhere, target_is_directory=True)
+                else:
+                    (work / 'log').mkdir()
+                    os.chmod(work / 'log', 0o775)
+                try:
+                    proc = self._action(script_copy, env, 'start')
+                    diag = self._start_diag(work, proc)
+                    self.assertEqual(proc.returncode, 1, diag[-300:])
+                    self.assertIn('不可信', diag)
+                    self.assertFalse((work / 'captured-http').exists(), 'daemon 不得启动')
+                    self.assertEqual(self._action(script_copy, env, 'status').returncode, 1)
+                    self.assertEqual(self._action(script_copy, env, 'stop').returncode, 0)
+                    self.assertEqual(victim.read_text(), '1 1 1\n', '不得改动链接目标内的文件')
+                    self.assertFalse((work / 'log' / 'tad-module.log').exists())
+                finally:
+                    self._quit_wait_mock(quit_file, work / 'run' / 'tad-module.pid')
 
     def test_cfg_published_in_race_window_is_read_before_serve(self):
         # luodaoyi R18①/R19③:真正的竞争窗口——脚本顶部判断时 cfg 尚不
@@ -601,6 +729,7 @@ int main(int argc, char **argv) {
             self.assertEqual(real_text.count(old_line), 1)
             script_copy = work / 'real-start-stop-status-test'
             script_copy.write_text(real_text.replace(old_line, new_line, 1))
+            self._sandbox_run_dirs(script_copy, work)
             script_copy.chmod(0o755)
             stub_env = self._postinst_env(work)
             stubs = work / 'bin-stubs'
@@ -635,7 +764,7 @@ int main(int argc, char **argv) {
                        CAPTURE=self._shpath(capture_file),
                        QUIT=self._shpath(quit_file))
             run_env = {**env, **stub_env}
-            pidfile = work / 'var' / 'tad-module.pid'
+            pidfile = work / 'run' / 'tad-module.pid'
             try:
                 proc = subprocess.run(['sh', str(script_copy), 'start'], env=run_env,
                                       capture_output=True, text=True, timeout=30)
@@ -699,6 +828,7 @@ int main(int argc, char **argv) {
                 self.assertEqual(real_text.count(old_line), 1)
                 script_copy = work / 'real-start-stop-status-test'
                 script_copy.write_text(real_text.replace(old_line, new_line, 1))
+                self._sandbox_run_dirs(script_copy, work)
                 script_copy.chmod(0o755)
                 stub_env = self._postinst_env(work)
                 stubs = work / 'bin-stubs'
@@ -725,7 +855,7 @@ int main(int argc, char **argv) {
                            CAPTURE=self._shpath(capture_file),
                            QUIT=self._shpath(quit_file))
                 run_env = {**env, **stub_env}
-                pidfile = work / 'var' / 'tad-module.pid'
+                pidfile = work / 'run' / 'tad-module.pid'
                 try:
                     proc = subprocess.run(['sh', str(script_copy), 'start'], env=run_env,
                                           capture_output=True, text=True, timeout=30)
@@ -795,6 +925,7 @@ int main(int argc, char **argv) {
                                  '生产脚本 NGINX_CONF_DIR 常量行必须恰有一处')
                 script_copy = work / 'real-start-stop-status-test'
                 script_copy.write_text(real_text.replace(old_line, new_line, 1))
+                self._sandbox_run_dirs(script_copy, work)
                 script_copy.chmod(0o755)
                 # 替换校验:副本里不得再残留生产目录常量,且新常量恰一处
                 copy_text = script_copy.read_text()
@@ -870,7 +1001,7 @@ int main(int argc, char **argv) {
                 run_env = {**env, **stub_env}
                 # 直接调用副本脚本(经脚本自身的 start 分支);mock daemon
                 # 自限寿命(alarm 120s)+finally 退出通知协作清理
-                pidfile = work / 'var' / 'tad-module.pid'
+                pidfile = work / 'run' / 'tad-module.pid'
                 proc = None
                 try:
                     proc = subprocess.run(['sh', str(script_copy), 'start'], env=run_env,
@@ -899,7 +1030,7 @@ int main(int argc, char **argv) {
                                       f'场景{idx}: 诊断须含冲突地址 {final_addr}')
                         self.assertFalse(pidfile.exists(),
                                          f'场景{idx}: 拦截场景不得留下 PID 文件')
-                        self.assertFalse((work / 'var' / 'tad-module.log').exists(),
+                        self.assertFalse((work / 'log' / 'tad-module.log').exists(),
                                          f'场景{idx}: 拦截场景守护进程不得启动')
                 finally:
                     # luodaoyi R15/R19②:退出通知协作清理+回执断言——向本

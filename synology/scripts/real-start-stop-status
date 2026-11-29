@@ -87,8 +87,16 @@ log_root() {
 }
 BIN="${PKGDEST}/bin/tad-module"
 WEBROOT="${PKGDEST}/ui/static"
-PIDFILE="${PKG_VAR}/tad-module.pid"
-LOGFILE="${PKG_VAR}/tad-module.log"
+# 守护进程 PID 与日志(luodaoyi review #40 生产路径边界):不放套件用户
+# 可写的 var——root 打开/截断/写入其中路径会跟随套件用户预置的目录项。
+# 改放 root 控制的运行目录,每次使用前校验(trusted_dir):
+#   PID → /run/tad-module(tmpfs,重启即清,与 PID 生命周期一致);
+#   日志 → /var/log/tad-module(持久,DSM「log」动作返回该真实路径)。
+# 两个目录常量各占一行,测试副本按行替换到私有临时目录。
+RUN_DIR="/run/tad-module"
+LOG_DIR="/var/log/tad-module"
+PIDFILE="${RUN_DIR}/tad-module.pid"
+LOGFILE="${LOG_DIR}/tad-module.log"
 CFG="${PKG_ETC}/config.json"
 AUTH="${PKG_ETC}/web-auth.json"
 PROXY_TOKEN="${PKG_ETC}/proxy-token"
@@ -207,7 +215,35 @@ port_in_use() {
   }
 }
 
+# trusted_dir <dir>:目录可信 = 非符号链接的目录、属主恰为运行者 euid
+# (生产=root)、组/其他不可写;其父目录(解析链接后)属主为 euid 或 root
+# 且组/其他不可写(含 sticky 的公共目录一律不收)——非 root 无法替换目录项。
+_mode_no_gw() {
+  case "$(stat -c %A "$1" 2>/dev/null)" in
+    ''|?????w????|????????w?) return 1 ;;
+  esac
+  return 0
+}
+trusted_dir() {
+  _td_p="$(readlink -f "$(dirname "$1")" 2>/dev/null)" || return 1
+  [ -d "${_td_p}" ] || return 1
+  _td_po="$(stat -c %u "${_td_p}" 2>/dev/null)" || return 1
+  [ "${_td_po}" = "${_euid}" ] || [ "${_td_po}" = "0" ] || return 1
+  _mode_no_gw "${_td_p}" || return 1
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  [ "$(stat -c %u "$1" 2>/dev/null)" = "${_euid}" ] || return 1
+  _mode_no_gw "$1" || return 1
+}
+# 不存在时以 0755 创建(mkdir 不跟随已存在的目录项;已存在则只校验)
+ensure_trusted_dir() {
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    ( umask 022; mkdir "$1" ) 2>/dev/null || true
+  fi
+  trusted_dir "$1"
+}
+
 daemon_pid() {
+  trusted_dir "${RUN_DIR}" || return 0
   [ -f "${PIDFILE}" ] || return 0
   read -r pid saved_start saved_boot extra < "${PIDFILE}" || return 0
   case "${pid}" in ''|*[!0-9]*) return 0 ;; esac
@@ -507,6 +543,13 @@ case "${1:-}" in
     fi
     [ -x "${BIN}" ] || exit 1
     mkdir -p "${PKG_VAR}"
+    for _dir in "${RUN_DIR}" "${LOG_DIR}"; do
+      if ! ensure_trusted_dir "${_dir}"; then
+        log_root "启动失败:运行目录 ${_dir} 不可信(须为运行者独占、组与其他不可写的非链接目录,父目录同样受控),拒绝在其中写 PID/日志"
+        echo "启动失败:运行目录 ${_dir} 不可信,已拒绝启动。详细: $(diag_ref)" >&2
+        exit 1
+      fi
+    done
     rm -f "${PIDFILE}"
     # 自愈运行参数再预检端口。已有配置只在脚本顶部读过一次(luodaoyi R17:
     # 二次 source 会把非幂等语句执行两遍);这里按「是否已读」标志补读:
@@ -617,7 +660,9 @@ case "${1:-}" in
         kill -9 "${pid}" 2>/dev/null || true
       fi
     fi
-    rm -f "${PIDFILE}"
+    if trusted_dir "${RUN_DIR}"; then
+      rm -f "${PIDFILE}"
+    fi
     exit 0
     ;;
   release-fans)

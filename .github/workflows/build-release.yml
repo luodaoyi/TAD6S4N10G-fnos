@@ -55,10 +55,12 @@ jobs:
           for script in cmd/* scripts/build.sh scripts/build-spk.sh; do bash -n "$script"; done
           for script in synology/scripts/*; do sh -n "$script"; done
           python3 scripts/test-synology.py
-          # 生产日志边界(两个启动入口 UID 0 路径)需要真实 root:runner 非 root,单独 sudo 跑
+          # 生产日志/运行目录边界的 root 语义:runner 非 root,单独 sudo 跑
           sudo env "PATH=$PATH" python3 scripts/test-synology.py -v \
             SynologyScripts.test_entry_direct_root_diag_stderr_only \
-            SynologyScripts.test_entry_spm_root_diag_mirrored_by_package_user
+            SynologyScripts.test_entry_spm_root_diag_mirrored_by_package_user \
+            SynologyScripts.test_daemon_pid_and_log_in_trusted_run_dirs_full_lifecycle \
+            SynologyScripts.test_untrusted_run_dirs_refuse_start_and_are_not_touched
           node scripts/test-tadmodule-window.js
 
       - name: Download official fnpack
