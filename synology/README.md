@@ -131,6 +131,18 @@ HTTP_ADDR="127.0.0.1:8123"  # 默认仅本机；改为 0.0.0.0:8123 启用 Basic
 IT87_FORCE_ID=""      # 仅当系统自带 it87 模块时生效；字母数字，如 0x8620
 ```
 
+## 升级说明（从正式配置迁入 /var/lib/tad-module 之前的版本升级）
+
+- 运行参数（`HTTP_ADDR`、`IT87_FORCE_ID`）：首次启动时从旧 `etc/tad-module.cfg`
+  按数据只读导入到 `/var/lib/tad-module/tad-module.cfg`，之后请改新位置。
+- 独立端口（Basic 认证）凭据：旧 `etc/web-auth.json` 只在它和所在目录都能验证为
+  root 控制（root 属主、组/其他不可写、非链接）时才保留原密码。DSM 7 上 etc 由
+  套件用户创建、可被套件用户改写，此时**不会沿用旧密码**，而是生成新的随机密码：
+  用户名仍为 `admin`，新密码在 **`/var/lib/tad-module/initial-password.txt`**
+  （root 读取，需 SSH `sudo cat`）。启动诊断里也会注明这个位置。
+- 旧 `etc/` 下的文件不会被删除或改写，确认迁移无误后可自行清理。
+- 桌面嵌入模式（默认）不使用 Basic 凭据，不受影响。
+
 ## it87 风扇驱动（DSM 特有）
 
 DSM 没有 DKMS 工具链，本套件不会编译内核模块。驱动来源（任一）：

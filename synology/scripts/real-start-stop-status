@@ -405,25 +405,44 @@ ensure_it87() {
   modprobe it87 ${IT87_ARGS} 2>/dev/null || true
 }
 
+# legacy_auth_root_controlled:旧凭据文件能否证明出自 root(管理员)——
+# 普通文件、非符号链接、属主=运行者 euid(生产=root)、组/其他不可写、
+# 硬链接数=1,且所在目录经 trusted_dir 验证(非链接、属主=euid、组/其他
+# 不可写,父目录受控)。格式合法只说明是数据,不说明是管理员设置的。
+legacy_auth_root_controlled() {
+  [ -f "${LEGACY_AUTH}" ] && [ ! -L "${LEGACY_AUTH}" ] || return 1
+  [ "$(stat -c %u "${LEGACY_AUTH}" 2>/dev/null)" = "${_euid}" ] || return 1
+  [ "$(stat -c %h "${LEGACY_AUTH}" 2>/dev/null)" = "1" ] || return 1
+  _mode_no_gw "${LEGACY_AUTH}" || return 1
+  trusted_dir "$(dirname "${LEGACY_AUTH}")"
+}
+
 ensure_web_auth() {
   # 仅非回环监听需要：没有凭据文件就生成一份（守护进程 fail-closed，
   # 非回环无凭据会拒绝启动）。凭据在 root 控制目录(AUTH 所在目录),
-  # 密码同目录 initial-password.txt。旧版 etc/web-auth.json(postinst 以
-  # 套件用户生成)只按固定格式解析导入用户名/密码——兼容升级后原密码
-  # 不变;格式不符则重新生成。root 不改写 etc 里的旧文件。
+  # 密码同目录 initial-password.txt。
+  # 旧版 etc/web-auth.json(luodaoyi review #40 凭据边界):只有旧文件及其
+  # 目录都可验证为 root 控制时,才按固定格式保留原用户名/密码;套件用户
+  # 仍可改写的旧文件不作为管理员凭据导入——生成新的随机密码,并提示新
+  # 密码位置。root 不改写 etc 里的旧文件。
   [ -f "${AUTH}" ] && return 0
   _wa_dir="$(dirname "${AUTH}")"
   _wa_user="admin"
   _wa_pw=""
-  if [ "${LEGACY_AUTH}" != "${AUTH}" ] && [ -f "${LEGACY_AUTH}" ] && [ ! -L "${LEGACY_AUTH}" ] \
-     && [ "$(wc -l < "${LEGACY_AUTH}" 2>/dev/null)" -le 1 ] 2>/dev/null; then
-    _wa_line="$(head -c 512 "${LEGACY_AUTH}" 2>/dev/null | tr -d '\r\n')"
-    if printf '%s\n' "${_wa_line}" | grep -Eqx '\{"username":"[A-Za-z0-9_.-]{1,64}","password":"[A-Za-z0-9]{8,128}"\}'; then
-      _wa_user="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"\([^"]*\)","password":"[^"]*"}$/\1/p')"
-      _wa_pw="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"[^"]*","password":"\([^"]*\)"}$/\1/p')"
-      log_root "ensure_web_auth:导入旧版 etc 凭据(只解析固定格式)"
+  if [ "${LEGACY_AUTH}" != "${AUTH}" ] && [ -e "${LEGACY_AUTH}" ]; then
+    if ! legacy_auth_root_controlled; then
+      log_root "ensure_web_auth:旧版 ${LEGACY_AUTH} 及其目录不能验证为 root 控制(套件用户可改写),不沿用旧密码;已生成新随机密码,见 ${_wa_dir}/initial-password.txt"
+    elif [ "$(wc -l < "${LEGACY_AUTH}" 2>/dev/null)" -le 1 ] 2>/dev/null; then
+      _wa_line="$(head -c 512 "${LEGACY_AUTH}" 2>/dev/null | tr -d '\r\n')"
+      if printf '%s\n' "${_wa_line}" | grep -Eqx '\{"username":"[A-Za-z0-9_.-]{1,64}","password":"[A-Za-z0-9]{8,128}"\}'; then
+        _wa_user="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"\([^"]*\)","password":"[^"]*"}$/\1/p')"
+        _wa_pw="$(printf '%s\n' "${_wa_line}" | sed -n 's/^{"username":"[^"]*","password":"\([^"]*\)"}$/\1/p')"
+        log_root "ensure_web_auth:旧版凭据及其目录为 root 控制,保留原密码(只解析固定格式)"
+      else
+        log_root "ensure_web_auth:旧版凭据格式不符,不导入;已生成新随机密码,见 ${_wa_dir}/initial-password.txt"
+      fi
     else
-      log_root "ensure_web_auth:旧版 etc 凭据格式不符,不导入,重新生成"
+      log_root "ensure_web_auth:旧版凭据格式不符,不导入;已生成新随机密码,见 ${_wa_dir}/initial-password.txt"
     fi
   fi
   (

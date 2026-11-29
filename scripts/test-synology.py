@@ -605,44 +605,73 @@ int main(int argc, char **argv) {
                     self._quit_wait_mock(quit_file, pidfile, expect_ack=pidfile.exists())
 
     def test_legacy_config_and_credentials_upgrade_into_root_etc(self):
-        # 旧版升级回归:套件 etc 里有旧版 tad-module.cfg(独立端口)与 postinst
-        # 生成的 web-auth.json / initial-password.txt。首次 start:正式配置与
-        # 凭据落 root 控制目录(0700,文件 0600),原密码保留;etc 内容、权限、
-        # 文件集合均不被 root 改动;serve 用 root 目录的凭据与导入的地址。
+        # 旧版升级回归:套件 etc 里有旧版 tad-module.cfg(独立端口)与旧
+        # web-auth.json / initial-password.txt。地址按数据兼容导入;凭据两分支
+        # (luodaoyi review #40 凭据边界):
+        #   root-controlled:旧文件与 etc 目录均为运行者(生产=root)独占、组/
+        #     其他不可写 → 保留原密码;
+        #   package-writable:etc 目录组可写(root 宿主再 chown 给套件用户
+        #     65534,模拟 postinst 建的 etc)→ 不沿用旧密码,生成新随机密码,
+        #     诊断提示新密码位置。
+        # 两分支下 root 目录 0700/文件 0600;etc 内容、权限、mtime、文件集合
+        # 不被 root 改动;serve 用导入的地址。
         if not Path('/proc/self/stat').exists():
             self.skipTest('/proc 不可用(Windows 本机),CI Linux 覆盖')
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            script_copy, env, quit_file = self._lifecycle_sandbox(work)
-            etc = work / 'etc'
-            (etc / 'tad-module.cfg').write_text(
-                '# tad-module（DSM 版）运行参数；修改后重启套件生效\n'
-                'HTTP_ADDR="0.0.0.0:8231"\n'
-                '# it87 探测参数\n'
-                'IT87_FORCE_ID=""\n')
-            auth_line = '{"username":"admin","password":"Abc123LegacyPw456Def789X"}\n'
-            (etc / 'web-auth.json').write_text(auth_line)
-            (etc / 'initial-password.txt').write_text('Abc123LegacyPw456Def789X\n')
-            for f in etc.iterdir():
-                f.chmod(0o640)
-            before = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_mtime_ns) for f in etc.iterdir()}
-            pidfile = work / 'run' / 'tad-module.pid'
-            try:
-                proc = self._action(script_copy, env, 'start')
-                self.assertEqual(proc.returncode, 0, self._start_diag(work, proc)[-400:])
-                self.assertEqual((work / 'captured-http').read_text(), '0.0.0.0:8231')
-                rootetc = work / 'rootetc'
-                self.assertEqual(rootetc.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(rootetc.stat().st_uid, os.geteuid())
-                self.assertIn('HTTP_ADDR="0.0.0.0:8231"\n', (rootetc / 'tad-module.cfg').read_text())
-                self.assertEqual((rootetc / 'web-auth.json').read_text(), auth_line, '旧密码须原样导入')
-                self.assertEqual((rootetc / 'initial-password.txt').read_text(), 'Abc123LegacyPw456Def789X\n')
-                for name in ('tad-module.cfg', 'web-auth.json', 'initial-password.txt'):
-                    self.assertEqual((rootetc / name).stat().st_mode & 0o777, 0o600, name)
-                after = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_mtime_ns) for f in etc.iterdir()}
-                self.assertEqual(after, before, 'root 不得在套件 etc 生成、改权限或覆盖文件')
-            finally:
-                self._quit_wait_mock(quit_file, pidfile, expect_ack=pidfile.exists())
+        legacy_pw = 'Abc123LegacyPw456Def789X'
+        auth_line = '{"username":"admin","password":"' + legacy_pw + '"}\n'
+        for branch in ('root-controlled', 'package-writable'):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                script_copy, env, quit_file = self._lifecycle_sandbox(work)
+                etc = work / 'etc'
+                (etc / 'tad-module.cfg').write_text(
+                    '# tad-module（DSM 版）运行参数；修改后重启套件生效\n'
+                    'HTTP_ADDR="0.0.0.0:8231"\n'
+                    '# it87 探测参数\n'
+                    'IT87_FORCE_ID=""\n')
+                (etc / 'web-auth.json').write_text(auth_line)
+                (etc / 'initial-password.txt').write_text(legacy_pw + '\n')
+                for f in etc.iterdir():
+                    f.chmod(0o600)
+                if branch == 'root-controlled':
+                    os.chmod(etc, 0o700)
+                else:
+                    os.chmod(etc, 0o770)
+                    if os.geteuid() == 0:
+                        for f in [etc, *etc.iterdir()]:
+                            os.chown(f, 65534, 65534)
+                before = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_uid, f.stat().st_mtime_ns)
+                          for f in etc.iterdir()}
+                pidfile = work / 'run' / 'tad-module.pid'
+                try:
+                    proc = self._action(script_copy, env, 'start')
+                    diag = self._start_diag(work, proc)
+                    self.assertEqual(proc.returncode, 0, diag[-400:])
+                    self.assertEqual((work / 'captured-http').read_text(), '0.0.0.0:8231',
+                                     '地址设置按数据兼容导入')
+                    rootetc = work / 'rootetc'
+                    self.assertEqual(rootetc.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(rootetc.stat().st_uid, os.geteuid())
+                    self.assertIn('HTTP_ADDR="0.0.0.0:8231"\n', (rootetc / 'tad-module.cfg').read_text())
+                    auth = (rootetc / 'web-auth.json').read_text()
+                    pw = (rootetc / 'initial-password.txt').read_text()
+                    if branch == 'root-controlled':
+                        self.assertEqual(auth, auth_line, 'root 控制的旧凭据须保留原密码')
+                        self.assertEqual(pw, legacy_pw + '\n')
+                    else:
+                        self.assertNotIn(legacy_pw, auth, '套件用户可改写的旧凭据不得沿用')
+                        new_pw = pw.strip()
+                        self.assertRegex(new_pw, r'^[A-Za-z0-9]{24}$')
+                        self.assertEqual(auth, '{"username":"admin","password":"' + new_pw + '"}\n')
+                        self.assertIn('不沿用旧密码', diag)
+                        self.assertIn(str(rootetc / 'initial-password.txt'), diag, '须提示新密码位置')
+                    for name in ('tad-module.cfg', 'web-auth.json', 'initial-password.txt'):
+                        self.assertEqual((rootetc / name).stat().st_mode & 0o777, 0o600, name)
+                    after = {f.name: (f.read_bytes(), f.stat().st_mode, f.stat().st_uid, f.stat().st_mtime_ns)
+                             for f in etc.iterdir()}
+                    self.assertEqual(after, before, 'root 不得在套件 etc 生成、改权限或覆盖文件')
+                finally:
+                    self._quit_wait_mock(quit_file, pidfile, expect_ack=pidfile.exists())
 
     def test_daemon_pid_and_log_in_trusted_run_dirs_full_lifecycle(self):
         # luodaoyi review #40:root 不得在套件用户可写的 var 打开守护进程日志
