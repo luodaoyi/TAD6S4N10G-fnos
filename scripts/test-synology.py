@@ -183,7 +183,17 @@ cp "$FAKE_ELF" app/bin/tad-module
     @staticmethod
     def _definitions(source_text):
         # Load definitions only: no lifecycle action, module loading or hardware.
-        return source_text.split('\ncase "${1:-}" in\n')[0]
+        # 函数级测试关注 ensure_cfg/预检等逻辑及其诊断内容,统一把诊断落点
+        # 固定为文件(DIAG_SINK=file),root/非 root 宿主断言一致;落点本身
+        # 按 euid 的生产语义由 test_entry_*_root_diag_* 入口回归覆盖。
+        return source_text.split('\ncase "${1:-}" in\n')[0] + '\nDIAG_SINK=file\n'
+
+    @staticmethod
+    def _start_diag(work, proc):
+        # 整段 start 的诊断:非 root 宿主(CI)落 var/startup-debug.log;root
+        # 宿主(本地容器)按生产边界只走 stderr。两处合并后断言内容。
+        f = work / 'var/startup-debug.log'
+        return (f.read_text() if f.exists() else '') + (proc.stderr or '')
 
     _publish_bin = None  # 类级缓存:真实构建的 tad-module(linux/amd64)
     _build_dir = None    # 进程私有构建目录(CodeRabbit R21:并行检出隔离)
@@ -728,7 +738,7 @@ int main(int argc, char **argv) {
                                          f'{name}: daemon 不得收到 --http')
                         stash = work / 'var/wizard-install.env'
                         self.assertTrue(stash.is_file(), f'{name}: 暂存必须保留待重试')
-                        log = (work / 'var/startup-debug.log').read_text() if (work / 'var/startup-debug.log').exists() else ''
+                        log = self._start_diag(work, proc)
                         self.assertIn('配置提交失败', log,
                                       f'{name}: 失败原因必须落盘,日志={log[-300:]!r}')
                     else:
@@ -868,7 +878,7 @@ int main(int argc, char **argv) {
                     capture = (work / 'captured-http').read_text() if (work / 'captured-http').exists() else ''
                     if expect_pass:
                         if proc.returncode != 0:
-                            startup_log = (work / 'var/startup-debug.log').read_text() if (work / 'var/startup-debug.log').exists() else ''
+                            startup_log = self._start_diag(work, proc)
                             self.fail(f'场景{idx}: 正向场景应放行,rc={proc.returncode} stderr={proc.stderr!r} log={startup_log[-500:]!r}')
                         self.assertEqual(capture, final_addr,
                                          f'场景{idx}: serve 应收到迁移后地址 {final_addr},实际 {capture!r}')
@@ -882,7 +892,7 @@ int main(int argc, char **argv) {
                                          f'场景{idx}: 预检应拦截 exit 1,实际 rc={proc.returncode} capture={capture!r}')
                         self.assertEqual(capture, '',
                                          f'场景{idx}: 预检应拦截,daemon 不得收到 --http,实际 {capture!r}')
-                        startup_log = (work / 'var/startup-debug.log').read_text() if (work / 'var/startup-debug.log').exists() else ''
+                        startup_log = self._start_diag(work, proc)
                         self.assertIn('已被其他进程占用', startup_log,
                                       f'场景{idx}: 预检诊断必须落盘,日志={startup_log!r}')
                         self.assertIn(final_addr, startup_log,
@@ -1966,8 +1976,130 @@ exit 0
             log = (var / 'startup-debug-entry.log').read_text()
             self.assertIn('经 spm-exec 提权转发', log)
             self.assertIn('spm-exec 返回 42', log)
+            self.assertIn('[root stderr] rejected: package not enabled', log)
+            self.assertIn('rejected: package not enabled', result.stderr)
             self.assertFalse((var / 'startup-debug.log').exists(),
                              '薄壳不得预创建 root 侧独占的 startup-debug.log')
+
+    # ---- luodaoyi review #40 生产日志边界:两个启动入口在 UID 0 时都不得
+    # ---- 向套件用户可写的 var 写诊断;失败原因仍须可见、退出码透传。
+    # 两条均需真实 root(CI 以 sudo 单独跑这两条,非 root 宿主 skip)。
+
+    def _entry_sandbox(self, work, var_owner=None):
+        # 套件布局:<work>/scripts/{start-stop-status,real-start-stop-status},
+        # bin/tad-module(可执行替身,端口预检先于 serve 拦截,不会被执行),
+        # etc 已有 cfg(ensure_cfg 不发布),netstat 替身报告回环占用→
+        # real 走「端口已被占用」失败路径(rc=1、带原因)。PATH 不继承宿主。
+        scripts = work / 'scripts'
+        scripts.mkdir()
+        for name in ('start-stop-status', 'real-start-stop-status'):
+            shutil.copyfile(ROOT / 'synology/scripts' / name, scripts / name)
+            (scripts / name).chmod(0o755)
+        (work / 'etc').mkdir()
+        (work / 'etc/tad-module.cfg').write_text('HTTP_ADDR="127.0.0.1:8123"\nIT87_FORCE_ID=""\n')
+        (work / 'var').mkdir()
+        (work / 'bin').mkdir()
+        (work / 'bin/tad-module').write_text('#!/bin/sh\nexit 0\n')
+        (work / 'bin/tad-module').chmod(0o755)
+        stubs = work / 'bin-stubs'
+        stubs.mkdir()
+        (stubs / 'netstat').write_text(
+            '#!/bin/sh\ncase "$1" in -tlnp|-tln) '
+            "printf '%s\\n' 'tcp  0  0 127.0.0.1:8123  0.0.0.0:*  LISTEN' ;; esac\nexit 0\n")
+        (stubs / 'modprobe').write_text('#!/bin/sh\nexit 1\n')
+        for f in stubs.iterdir():
+            f.chmod(0o755)
+        if var_owner is not None:
+            os.chmod(work, 0o755)
+            os.chown(work / 'var', var_owner, var_owner)
+        env = {'PATH': str(stubs) + ':/bin:/usr/bin', 'HOME': str(work),
+               'SYNOPKG_PKGDEST': str(work),
+               'SYNOPKG_PKGETC': str(work / 'etc'),
+               'SYNOPKG_PKGVAR': str(work / 'var')}
+        return scripts, env
+
+    def _assert_no_root_diag_in_var(self, work):
+        var = work / 'var'
+        root_files = [f.name for f in var.iterdir() if f.stat().st_uid == 0]
+        self.assertEqual(root_files, [], f'root 不得在套件 var 创建文件: {root_files}')
+        self.assertFalse((var / 'startup-debug.log').exists(),
+                         'root 入口不得写 startup-debug.log')
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'geteuid') and os.geteuid() == 0,
+                         '需要真实 root(CI 以 sudo 单独运行)')
+    def test_entry_direct_root_diag_stderr_only(self):
+        # uid=0 直接入口(DSM 6/调试):薄壳 exec real。两层诊断都只走
+        # stderr,var 里不得出现任何诊断文件;失败原因可见、rc=1 透传。
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            scripts, env = self._entry_sandbox(work)
+            proc = subprocess.run(['sh', str(scripts / 'start-stop-status'), 'start'],
+                                  env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn('[start-stop-status] action=start uid=0', proc.stderr)
+            self.assertIn('[real]', proc.stderr)
+            self.assertIn('已被其他进程占用', proc.stderr)
+            self.assertIn('127.0.0.1:8123', proc.stderr)
+            self._assert_no_root_diag_in_var(work)
+            self.assertFalse((work / 'var/startup-debug-entry.log').exists(),
+                             'uid=0 薄壳不得写 entry 日志')
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'geteuid') and os.geteuid() == 0,
+                         '需要真实 root(CI 以 sudo 单独运行)')
+    def test_entry_spm_root_diag_mirrored_by_package_user(self):
+        # DSM 7 生产路径:薄壳以套件用户运行 → spm-exec(setuid root)→ real
+        # 以 root 执行。替身 spm-exec 是测试内编译的 setuid-root ELF(只做
+        # setgid/setuid(0)+execvp,等价 SPM 的提权语义)。断言:rc 透传、
+        # root 不写 var、失败原因经薄壳透传 stderr 且由套件用户镜像进 entry 日志。
+        cc = shutil.which('cc') or shutil.which('gcc')
+        setpriv = shutil.which('setpriv')
+        if not cc or not setpriv:
+            self.skipTest('需要 C 编译器与 setpriv')
+        nobody = 65534
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            scripts, env = self._entry_sandbox(work, var_owner=nobody)
+            src = work / 'fake-spm-exec.c'
+            src.write_text(r"""
+#include <unistd.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (setgid(0) != 0 || setuid(0) != 0) { perror("fake-spm-exec"); return 3; }
+    execvp(argv[1], argv + 1);
+    perror("fake-spm-exec exec");
+    return 4;
+}
+""")
+            fake = work / 'fake-spm-exec'
+            r = subprocess.run([cc, '-o', str(fake), str(src)], capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                self.fail(f'fake spm-exec 编译失败: {r.stderr[-300:]}')
+            os.chown(fake, 0, 0)
+            fake.chmod(0o4755)
+            env['TAD_SPM_EXEC'] = str(fake)
+            env['TMPDIR'] = str(work / 'var')  # 套件用户私有临时文件落自己的目录
+            proc = subprocess.run(
+                [setpriv, f'--reuid={nobody}', f'--regid={nobody}', '--clear-groups',
+                 'sh', str(scripts / 'start-stop-status'), 'start'],
+                env=env, capture_output=True, text=True, timeout=30)
+            entry = work / 'var/startup-debug-entry.log'
+            entry_text = entry.read_text() if entry.exists() else ''
+            if 'fake-spm-exec:' in proc.stderr:
+                self.skipTest(f'宿主不支持 setuid(nosuid 挂载?): {proc.stderr[-200:]}')
+            self.assertEqual(proc.returncode, 1, f'stderr={proc.stderr!r} entry={entry_text!r}')
+            # real 确实以 root 执行且走 stderr 落点
+            self.assertIn('[real]', proc.stderr)
+            self.assertIn('已被其他进程占用', proc.stderr)
+            # root 不写 var;entry 日志属套件用户,镜像了 root 侧失败原因
+            self._assert_no_root_diag_in_var(work)
+            self.assertTrue(entry.exists(), 'entry 日志应由套件用户写出')
+            self.assertEqual(entry.stat().st_uid, nobody)
+            self.assertIn('[root stderr]', entry_text)
+            self.assertIn('已被其他进程占用', entry_text)
+            self.assertIn('spm-exec 返回 1', entry_text)
+            self.assertEqual([f.name for f in (work / 'var').iterdir() if f.name.startswith('tad-module-entry.')],
+                             [], '临时 stderr 文件必须清理')
 
     @unittest.skipUnless(shutil.which('node'), 'node unavailable')
     def test_desktop_window_config_passthrough(self):

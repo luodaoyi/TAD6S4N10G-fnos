@@ -9,9 +9,16 @@
 # 用户前置流程：安装并「激活」SPM → 安装本套件 → SPM 的 Package 标签勾选
 # 启用 tad-module → 启动本套件。
 #
-# 诊断（PR#39 后新增，DSM 7.2.1 用户反馈启动失败排查）：所有失败路径都会把
-# 原因与运行上下文写入套件 var 目录的 startup-debug.log——DSM 套件中心的
-# 失败弹窗只有笼统文案，stderr 会被吞掉，这个文件是排障的事实来源。
+# 诊断（PR#39 后新增，DSM 7.2.1 用户反馈启动失败排查）：DSM 套件中心的
+# 失败弹窗只有笼统文案，所以失败路径要留下可查的事实。
+#
+# 生产日志边界（luodaoyi review #40）：var 目录对套件用户可写，root 绝不
+# 往里写诊断——
+#   - uid=0 入口（DSM 6/调试直接 root）：诊断只写 stderr，然后 exec real；
+#   - 非 root 入口（DSM 7 套件用户，经 spm-exec 提权）：本薄壳自身的记录写
+#     startup-debug-entry.log（套件用户写自己的目录，无越权）；real 脚本在
+#     root 下只输出 stderr，本薄壳把它原样透传到 stderr，同时镜像进 entry
+#     日志——root 侧失败原因仍有落盘的事实来源，但落盘者是套件用户。
 set -eu
 
 PKG="tad-module"
@@ -20,28 +27,29 @@ REAL="${HERE}/real-start-stop-status"
 
 # 日志位置：DSM 调用时 SYNOPKG_PKGVAR 指向运行数据目录（套件用户可写）；
 # 手动调用时按 /var/packages/<pkg>/var 惯例推导（只为记录，失败不影响主流程）。
-# 本薄壳以套件用户身份运行（root 降权前），与 real 脚本(root)分写两个文件
-# (luodaoyi 权限审查):薄壳若在共享 startup-debug.log 里预创建/追加,该文件
-# 属主为套件用户,root 侧硬化追加(log_root 校验属主/链接/硬链接数)会拒绝
-# 整个文件的诊断落盘——提权入口的记录与本脚本自身的失败诊断写
-# startup-debug-entry.log,root 侧独占写 startup-debug.log。
 PKG_VAR_LOG="${SYNOPKG_PKGVAR:-/var/packages/${PKG}/var}"
 STARTUP_LOG="${PKG_VAR_LOG}/startup-debug-entry.log"
 
-log() {
-  mkdir -p "${PKG_VAR_LOG}" 2>/dev/null || true
-  echo "$(date '+%Y-%m-%dT%H:%M:%S') [start-stop-status] $*" >> "${STARTUP_LOG}" 2>/dev/null || true
-}
+if [ "$(id -u)" = "0" ]; then
+  log() {
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') [start-stop-status] $*" >&2
+  }
+else
+  log() {
+    mkdir -p "${PKG_VAR_LOG}" 2>/dev/null || true
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') [start-stop-status] $*" >> "${STARTUP_LOG}" 2>/dev/null || true
+  }
+fi
 
 if [ "$(id -u)" = "0" ]; then
-  log "action=$1 uid=0 → 直接执行 real 脚本"
+  log "action=${1:-} uid=0 → 直接执行 real 脚本（诊断只走 stderr，不写套件目录）"
   exec sh "${REAL}" "$@"
 fi
 
 # TAD_SPM_EXEC 仅测试注入用(luodaoyi review #40:隔离测试 mock spm-exec);
 # 生产路径恒为 SPM 的 setuid 入口
 SPM_EXEC="${TAD_SPM_EXEC:-/usr/local/bin/spm-exec}"
-log "action=$1 uid=$(id -u) spm-exec=$([ -x "${SPM_EXEC}" ] && echo present || echo missing) SYNOPKG_PKGDEST=${SYNOPKG_PKGDEST:-unset} SYNOPKG_PKGVAR=${SYNOPKG_PKGVAR:-unset}"
+log "action=${1:-} uid=$(id -u) spm-exec=$([ -x "${SPM_EXEC}" ] && echo present || echo missing) SYNOPKG_PKGDEST=${SYNOPKG_PKGDEST:-unset} SYNOPKG_PKGVAR=${SYNOPKG_PKGVAR:-unset}"
 
 if [ ! -x "${SPM_EXEC}" ]; then
   log "失败:spm-exec 不存在——SPM 未安装或未启用提权入口"
@@ -51,7 +59,7 @@ if [ ! -x "${SPM_EXEC}" ]; then
   echo "     （https://github.com/XPEnology-Community/SimplePermissionManager）" >&2
   echo "  2. 在 SPM 界面的 Package 标签勾选启用 ${PKG}" >&2
   echo "  3. 回到套件中心启动本套件" >&2
-  echo "诊断日志: ${PKG_VAR_LOG}/startup-debug.log(root 侧) 与 startup-debug-entry.log(提权入口)" >&2
+  echo "诊断日志: ${STARTUP_LOG}" >&2
   exit 1
 fi
 
@@ -62,6 +70,19 @@ fi
 # 拒绝时日志确实落盘、退出码原样透传给 DSM。
 log "经 spm-exec 提权转发（如失败,通常为 SPM Package 标签未勾选本套件）"
 rc=0
-"${SPM_EXEC}" sh "${REAL}" "$@" || rc=$?
+# root 侧 stderr 先落到套件用户私有临时文件（umask 077，mktemp 独占创建），
+# 结束后原样透传 stderr 并逐行镜像进 entry 日志。mktemp 不可用时退化为
+# 直接透传（诊断仍在 stderr，只是不落盘），不影响退出码。
+_errf="$( (umask 077; mktemp "${TMPDIR:-/tmp}/tad-module-entry.XXXXXX") 2>/dev/null )" || _errf=""
+if [ -n "${_errf}" ]; then
+  "${SPM_EXEC}" sh "${REAL}" "$@" 2>"${_errf}" || rc=$?
+  cat "${_errf}" >&2 || true
+  while IFS= read -r _l || [ -n "${_l}" ]; do
+    log "[root stderr] ${_l}"
+  done < "${_errf}"
+  rm -f "${_errf}"
+else
+  "${SPM_EXEC}" sh "${REAL}" "$@" || rc=$?
+fi
 log "spm-exec 返回 ${rc}"
 exit ${rc}

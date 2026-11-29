@@ -36,24 +36,45 @@ if [ -z "${SYNOPKG_PKGVAR:-}" ]; then
       ;;
   esac
 fi
-# 与薄壳 start-stop-status 写同一个诊断文件。此前本脚本只引用未定义该变量，
-# set -u 下端口占用预检一触发就死于 unbound variable，提示与日志全落空。
-# 必须在 PKG_VAR 的 @appdata 回退解析完之后再赋值——手动调用(无
-# SYNOPKG_PKGVAR)时目录可能已被回退改写，日志要落进最终运行目录
-# (luodaoyi review #40 第 4 条)。
+# 诊断落点(luodaoyi review #40 生产日志边界):var 目录对套件用户可写,
+# root 不得在其中创建/追加任何诊断文件——即使有属主/链接校验,root 写入
+# 套件用户可控目录本身就是越界面(TOCTOU、目录项替换)。因此:
+#   - euid=0(生产:经 spm-exec 提权,或 DSM 6/调试直接 root):诊断只写
+#     stderr,不碰文件系统。薄壳(套件用户身份)把 spm-exec 的 stderr 镜像
+#     进它自己的 startup-debug-entry.log——文件由套件用户写自己的目录,
+#     不存在提权写入;
+#   - 非 root(开发/CI):保留 startup-debug.log 文件诊断(下方硬化追加)。
+# DIAG_SINK 只由 euid 决定,不读环境变量(测试在 source 定义后显式改写)。
+# STARTUP_LOG 必须在 PKG_VAR 的 @appdata 回退解析完之后再赋值——手动调用
+# (无 SYNOPKG_PKGVAR)时目录可能已被回退改写(luodaoyi review #40 第 4 条)。
 STARTUP_LOG="${PKG_VAR}/startup-debug.log"
-
-# log_root 硬化追加(luodaoyi 权限审查:薄壳以套件用户身份在 root 降权前
-# 可写 var 目录,root 再追加同一文件会跟随套件用户预置的 symlink/硬链接
-# 写任意路径)。本脚本以 root 运行,追加前校验目标:
-#   1. 普通文件且非符号链接(-h 排除 symlink 自身,readlink -f 排除父目录链);
-#   2. 属主恰为当前 euid(生产=root;套件用户写入的文件属主≠root,拒绝);
-#   3. 硬链接数=1(排除指向别处的硬链接替身);
-# 任一不满足→安全跳过本次写入(不碰不可信路径),诊断改走 stderr。
-# 文件不存在时:在受信目录内以 noclobber 独占创建并 chmod 600。
 _euid="$(id -u)"
+if [ "${_euid}" = "0" ]; then
+  DIAG_SINK=stderr
+else
+  DIAG_SINK=file
+fi
+# 失败提示里指向诊断位置
+diag_ref() {
+  if [ "${DIAG_SINK}" = "stderr" ]; then
+    echo "见上方 [real] 诊断输出(root 不写套件目录;经 SPM 启动时薄壳另存于 ${PKG_VAR}/startup-debug-entry.log)"
+  else
+    echo "${STARTUP_LOG}"
+  fi
+}
+
+# 非 root 文件诊断的硬化追加(luodaoyi 权限审查):追加前校验目标——
+#   1. 普通文件且非符号链接;
+#   2. 属主恰为当前 euid;
+#   3. 硬链接数=1(排除指向别处的硬链接替身);
+# 任一不满足→安全跳过本次写入,诊断改走 stderr。
+# 文件不存在时:noclobber 独占创建并 chmod 600。
 log_root() {
   _msg="$*"
+  if [ "${DIAG_SINK}" = "stderr" ]; then
+    echo "$(date '+%Y-%m-%dT%H:%M:%S') [real] ${_msg}" >&2
+    return 0
+  fi
   if [ -L "${STARTUP_LOG}" ] || [ -e "${STARTUP_LOG}" ] && { [ ! -f "${STARTUP_LOG}" ] || [ "$(stat -c %u "${STARTUP_LOG}" 2>/dev/null)" != "${_euid}" ] || [ "$(stat -c %h "${STARTUP_LOG}" 2>/dev/null)" != "1" ]; }; then
     echo "startup-debug.log 路径不可信(非运行者独占普通文件),跳过诊断落盘: ${_msg}" >&2
     return 0
@@ -506,7 +527,7 @@ case "${1:-}" in
       {
         echo "$(date '+%Y-%m-%dT%H:%M:%S') 启动失败:有效向导暂存存在但配置提交失败,拒绝以默认地址静默启动;暂存已保留,下次 start 重试"
       } | while IFS= read -r _l; do log_root "$_l"; done
-      echo "启动失败:有效向导暂存存在但配置提交失败,已保留暂存待重试;详细: ${STARTUP_LOG}" >&2
+      echo "启动失败:有效向导暂存存在但配置提交失败,已保留暂存待重试;详细: $(diag_ref)" >&2
       exit 1
     fi
     # 旧版默认值迁移:独立端口时代遗留的 ":8123"(空主机=通配语义)改为
@@ -531,7 +552,7 @@ case "${1:-}" in
         echo "      或停掉占用该端口的进程/容器"
       } | while IFS= read -r _l; do log_root "$_l"; done
       echo "启动失败:${HTTP_ADDR} 端口已被其他进程占用(常见于 Docker 容器映射或 RR 组件)。" >&2
-      echo "处置:改 ${CFG_FILE} 的 HTTP_ADDR 端口后重启套件。详细: ${STARTUP_LOG}" >&2
+      echo "处置:改 ${CFG_FILE} 的 HTTP_ADDR 端口后重启套件。详细: $(diag_ref)" >&2
       exit 1
     fi
     ensure_power
@@ -575,7 +596,7 @@ case "${1:-}" in
         } | while IFS= read -r _l; do log_root "$_l"; done
         echo "tad-module 在启动阶段退出，最近日志："
         tail -n 5 "${LOGFILE}" 2>/dev/null || true
-        echo "详细诊断: ${STARTUP_LOG}" >&2
+        echo "详细诊断: $(diag_ref)" >&2
         exit 1
       fi
       i=$((i + 1))
