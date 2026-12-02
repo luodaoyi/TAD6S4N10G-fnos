@@ -145,8 +145,9 @@ func (m *Manager) StartStress(options StressOptions) error {
 		sampleWorker = m.stressSampleLoop
 	}
 	if normalized.CPU {
-		// 物理核显之外，N305 有 8 个线程：默认全部打满，负载才接近 AIDA64 的 CPU 压测。
-		for index := 0; index < runtime.NumCPU(); index++ {
+		// 留 1 个 M 线程给 CRPS 刷新 (LockOSThread 独占) 与 HTTP handler; worker 数见 cpuStressWorkerCount。
+		workerCount := cpuStressWorkerCount()
+		for index := 0; index < workerCount; index++ {
 			workers.Add(1)
 			go cpuWorker(stop, &workers)
 		}
@@ -271,6 +272,27 @@ func (m *Manager) normalizeStressOptions(options StressOptions) (StressOptions, 
 	return options, nil
 }
 
+// cpuStressWorkerCount 返回 CPU 压测 worker 数: runtime.NumCPU()-1, 至少 1。
+// 预留 1 个 M 线程给 CRPS 刷新 (LockOSThread 独占) 与 HTTP handler, 避免压测
+// 把所有 OS 线程占满导致监控断链、接口超时。抽成函数便于单测断言。
+func cpuStressWorkerCount() int {
+	n := runtime.NumCPU() - 1
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// cpuStressBatchSize 每个 worker 每轮计算的迭代次数; 抽成变量便于单测缩小到 1,
+// 快速验证每轮结束后会 yield 让出内核时间片。
+var cpuStressBatchSize = 200000
+
+// cpuStressYield 每轮计算后的让出动作: 用 time.Sleep 做 syscall 让内核把 OS 线程
+// 标记 sleeping, HTTP handler / GC / CRPS 刷新的线程才能拿到调度。
+// runtime.Gosched 只让 Go 调度层让出, 高负载下不足以避免监控断链。
+// 抽成变量便于单测替身观测调用。
+var cpuStressYield = func() { time.Sleep(1 * time.Millisecond) }
+
 func cpuStressWorker(stop <-chan struct{}, workers *sync.WaitGroup) {
 	defer workers.Done()
 	var value float64
@@ -280,12 +302,13 @@ func cpuStressWorker(stop <-chan struct{}, workers *sync.WaitGroup) {
 			return
 		default:
 		}
-		for index := 0; index < 200000; index++ {
+		for index := 0; index < cpuStressBatchSize; index++ {
 			value += math.Sqrt(float64(index)) * math.Cos(float64(index))
 		}
 		if math.IsInf(value, 0) || math.IsNaN(value) {
 			value = 0
 		}
+		cpuStressYield()
 	}
 }
 

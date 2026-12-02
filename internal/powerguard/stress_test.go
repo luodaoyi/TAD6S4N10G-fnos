@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -238,4 +240,74 @@ func TestTrimCommandOutputKeepsTail(t *testing.T) {
 	if !strings.Contains(trimmed, "输出过长") {
 		t.Fatalf("超长输出应被截断: %q", trimmed)
 	}
+}
+
+// CPU worker 数必须是 NumCPU()-1 (至少 1), 预留一个 OS 线程给 CRPS 刷新与 HTTP handler。
+func TestCPUStressWorkerCountLeavesOneCore(t *testing.T) {
+	want := runtime.NumCPU() - 1
+	if want < 1 {
+		want = 1
+	}
+	if got := cpuStressWorkerCount(); got != want {
+		t.Fatalf("cpuStressWorkerCount=%d, want %d (NumCPU=%d)", got, want, runtime.NumCPU())
+	}
+}
+
+// StartStress("cpu") 实际启动的 worker 数应等于 cpuStressWorkerCount()。
+func TestStartStressLaunchesExpectedCPUWorkers(t *testing.T) {
+	m := writeStressTestConfig(t, false)
+	var count atomic.Int32
+	m.stressCPUWorker = func(stop <-chan struct{}, workers *sync.WaitGroup) {
+		defer workers.Done()
+		count.Add(1)
+		<-stop
+	}
+	if err := m.StartStress(StressOptions{CPU: true, DurationSeconds: 1}); err != nil {
+		t.Fatalf("启动失败: %v", err)
+	}
+	want := cpuStressWorkerCount()
+	deadline := time.After(2 * time.Second)
+	for int(count.Load()) < want {
+		select {
+		case <-deadline:
+			t.Fatalf("启动 worker 数=%d, want %d", count.Load(), want)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	_ = m.StopStress()
+}
+
+// cpuStressWorker 每完成一批计算必须调用一次 yield (time.Sleep), 让内核真正让出
+// OS 线程时间片, 否则高负载下监控/HTTP 会饿死。缩小批大小到 1 快速验证调用发生。
+func TestCPUStressWorkerYieldsEachBatch(t *testing.T) {
+	origBatch := cpuStressBatchSize
+	origYield := cpuStressYield
+	cpuStressBatchSize = 1
+	var yields atomic.Int32
+	cpuStressYield = func() { yields.Add(1) }
+	t.Cleanup(func() {
+		cpuStressBatchSize = origBatch
+		cpuStressYield = origYield
+	})
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer close(done)
+		cpuStressWorker(stop, &wg)
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for yields.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatalf("cpuStressWorker 未按预期 yield, count=%d", yields.Load())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	close(stop)
+	wg.Wait()
+	<-done
 }

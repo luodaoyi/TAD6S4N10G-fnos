@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,8 +26,9 @@ import (
 // 刷新与请求共用总线锁, 串行化无竞争; 缓存也降低了多客户端轮询的总线压力。
 
 const (
-	StatusRefreshInterval = 3 * time.Second  // 快照后台刷新周期
-	StatusSnapshotMaxAge  = 10 * time.Second // 快照最大可信时长, 超出回退实时读
+	StatusRefreshInterval  = 3 * time.Second  // 快照后台刷新周期
+	StatusSnapshotStaleAge = 15 * time.Second // 整份快照超过此时长未刷新 → stale=true
+	FieldStaleAge          = 15 * time.Second // 单字段超过此时长未成功读到 → 过期, 不再补齐/不采信
 )
 
 var (
@@ -34,22 +37,280 @@ var (
 	statusTs   time.Time
 	// fanSnapRefresh: 风扇设置后的延后快照刷新进行中标记 (防连点堆积 goroutine)
 	fanSnapRefresh atomic.Bool
+	// statusFailCount: 连续刷新失败计数, 达 busResetAfterFails 后自动复位 PMBus 从机
+	// —— 防止压力测试/GC 长暂停等导致 bitbang 时序崩后从机状态机卡死、永久读不到数据
+	statusFailCount    atomic.Int32
+	busResetAfterFails = 3 // 3 次失败 ≈ 9 秒
 )
 
-// refreshStatusSnapshot 立即读一轮并更新快照 (风扇切换后调用, 消除缓存滞后跳动)
+// busResetHook 单测替身: 非 nil 时 refreshStatusSnapshot 用它代替 Bus.busReset,
+// 便于设备无关地验证"连续失败达阈值后自动复位"行为, 不触碰真实 GPIO。
+var busResetHook atomic.Pointer[func(b *Bus) error]
+
+func setBusResetHook(fn func(b *Bus) error) {
+	if fn == nil {
+		busResetHook.Store(nil)
+		return
+	}
+	busResetHook.Store(&fn)
+}
+
+// fieldFresh 按字段记录最后一次成功读取的时间戳 (区别于整份快照的 statusTs)。
+// 修复点: 旧实现只要 VIN/VOUT/IOUT 任一可读就刷新整份快照时间, mergeSnapshot 又把
+// 上一轮值无限期带到下一轮, snapshotOK 把过期 VOUT 当正常 → 页面可长期显示正常且
+// 不标过期。现在每个字段独立记时: 过期字段不再由旧值补齐 (显式置空), 健康判断也
+// 只采信新鲜值。
+var fieldFresh = struct {
+	sync.Mutex
+	ts map[string]time.Time
+}{ts: make(map[string]time.Time)}
+
+// markFieldFresh 记录某字段本轮读取成功 (仅在 readAll 读到非空值时调用)。
+func markFieldFresh(key string) {
+	fieldFresh.Lock()
+	fieldFresh.ts[key] = time.Now()
+	fieldFresh.Unlock()
+}
+
+// fieldIsFresh 判断某字段是否在有效期内被成功读到过。
+func fieldIsFresh(key string, now time.Time) bool {
+	fieldFresh.Lock()
+	t, ok := fieldFresh.ts[key]
+	fieldFresh.Unlock()
+	return ok && !t.IsZero() && now.Sub(t) <= FieldStaleAge
+}
+
+// resetFieldFresh 清空字段新鲜度记录 (仅测试用, 避免跨用例污染)。
+func resetFieldFresh() {
+	fieldFresh.Lock()
+	fieldFresh.ts = make(map[string]time.Time)
+	fieldFresh.Unlock()
+}
+
+// refreshStatusSnapshot 立即读一轮并更新快照 (风扇切换后调用, 消除缓存滞后跳动)。
+// 连续失败达 busResetAfterFails 次时自动调 busReset 复位 PMBus 从机状态机,
+// 防止 bitbang 时序崩后从机卡在中间状态、永久读不到数据。
+// 注意: busReset 本身也依赖 time.Sleep 做时序, 高 CPU 负载下也会失败 ——
+// 失败时不清零计数, 下一轮刷新还会累计到阈值再 try, 直到真的复位成功为止。
 func refreshStatusSnapshot(bus *Bus) {
-	if snap := readAll(bus); snap != nil && snap["error"] == nil {
+	snap := readAll(bus)
+	// 核心遥测 (VIN/VOUT/IOUT) 一个都读不到 → 视为整轮失败 (总线无响应), 保留旧快照
+	// 并累计失败计数触发自动复位; 只有个别字段读失败时合并上一份快照补齐 (见 mergeSnapshot)。
+	// 注意: 成功只代表总线有响应, 单字段是否新鲜由 fieldFresh 独立判断, snapshotOK 不采信过期值。
+	if snap != nil && snap["error"] == nil && coreReadable(snap) {
+		now := time.Now()
+		statusMu.Lock()
+		prev := statusSnap
+		statusMu.Unlock()
+		snap = mergeSnapshot(prev, snap, now)
+		snap["ok"] = snapshotOK(snap, now)
+		snap["stale_fields"] = staleFieldList(snap, now)
+		snap["unknown_fields"] = unknownFieldList(snap)
+		statusFailCount.Store(0) // 总线有响应 → 不是总线卡死, 复位计数清零
 		statusMu.Lock()
 		statusSnap = snap
-		statusTs = time.Now()
+		statusTs = now
 		statusMu.Unlock()
+		return
 	}
+	// 未配置 (gpio-not-configured) 或硬件不可用的总线不做失败计数与自动复位 ——
+	// busReset 会驱动 GPIO, 对未配置主机复位等于无谓地周期性触碰硬件 (coderabbit 评审项)。
+	// 只对已配置且硬件可用、但核心遥测连续读失败的总线做恢复。
+	if !bus.isConfigured() || !bus.isOK() {
+		return
+	}
+	// 失败: 计数 +1, 达到阈值则尝试复位
+	fails := statusFailCount.Add(1)
+	if int(fails) >= busResetAfterFails {
+		var busErr error
+		if h := busResetHook.Load(); h != nil {
+			busErr = (*h)(bus)
+		} else {
+			busErr = bus.busReset()
+		}
+		if busErr != nil {
+			Logf("status: 连续 %d 次刷新失败, 自动 busReset 也失败 (高负载时序崩), 计数不清零继续重试: %v", fails, busErr)
+			// 失败不清零 —— 让下一轮刷新 (3s 后) 还能达到阈值继续 try
+		} else {
+			Logf("status: 连续 %d 次刷新失败, 自动 busReset 复位 PMBus 从机", fails)
+			statusFailCount.Store(0) // 只有复位成功才清零
+		}
+	}
+}
+
+// coreReadable 判断这一轮是否至少读到了核心遥测 (任一非空)。
+// 全为空说明总线整轮失效, 不能当作"部分丢帧"去合并旧值, 否则数据会永久冻结。
+func coreReadable(snap map[string]any) bool {
+	for _, k := range []string{"vin", "vout", "iout"} {
+		if snap[k] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeSnapshot 用上一份快照补齐本轮读失败 (值为 nil) 的字段, 但只携带仍在有效期内的旧值。
+// 偶发丢帧 (1~2 轮) 补齐上一轮值避免前端看到 null; 超过 FieldStaleAge 仍读不到的字段不再
+// 补齐 (保持 nil = 显式缺失), 防止旧值被无限期携带、把过期数据当正常。
+// status_regs 的每个原始字节按各自寄存器新鲜度独立补齐; warn/fault 为锁存位, 本轮读到什么就是什么。
+func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
+	if prev == nil {
+		return cur
+	}
+	for k, v := range cur {
+		if v == nil {
+			if pv, ok := prev[k]; ok && pv != nil && fieldIsFresh(k, now) {
+				cur[k] = pv
+			}
+		}
+	}
+	if cr, ok := cur["status_regs"].(map[string]any); ok {
+		if pr, ok2 := prev["status_regs"].(map[string]any); ok2 {
+			// 本轮读失败的寄存器 (原始字节为 nil, 补齐前判断)。
+			failed := make(map[string]bool)
+			for name, key := range statusRegKeys {
+				if cr[key] == nil {
+					failed[name] = true
+				}
+			}
+			// 读失败的寄存器保留其上一轮已锁存的 fault/warn 位: 锁存故障不应因单次读失败
+			// 就被清除显示 (只有成功读到该寄存器且位清零才清除), 否则持续的单寄存器读失败
+			// 会掩盖真实故障 (coderabbit 评审项)。
+			preserveLatchedStatus(cr, pr, failed)
+			// 再按各自寄存器新鲜度补齐原始字节 (不用整组时间):
+			// 某寄存器本轮读失败但仍在有效期内 → 带上一轮值避免前端 null;
+			// 超过有效期仍读不到 → 保持 nil (未知), 不被其它寄存器的新鲜度"带活"。
+			for name, key := range statusRegKeys {
+				if cr[key] == nil {
+					if pv, ok3 := pr[key]; ok3 && pv != nil && fieldIsFresh(statusRegFreshKey(name), now) {
+						cr[key] = pv
+					}
+				}
+			}
+		}
+	}
+	return cur
+}
+
+// staleFieldList 列出需要前端显式标注的非正常字段:
+// 1) 曾成功读到、但本轮缺失或已过期的字段 ("过期");
+// 2) 关键状态寄存器首次缺失 (从未读到) —— 这类字段没有时间戳, 若只遍历时间戳就会漏标,
+//    导致 ok=false 时 stale_fields 仍为空 (luodaoyi 评审项)。
+// 两类用 unknownFieldList 区分: 命中 unknown_fields 的属"未知(从未读到)", 其余属"过期"。
+func staleFieldList(snap map[string]any, now time.Time) []string {
+	fieldFresh.Lock()
+	tsCopy := make(map[string]time.Time, len(fieldFresh.ts))
+	for k, t := range fieldFresh.ts {
+		tsCopy[k] = t
+	}
+	fieldFresh.Unlock()
+
+	regs, _ := snap["status_regs"].(map[string]any)
+	set := make(map[string]bool)
+	// 1) 曾读到 (有时间戳) 但本轮缺失或已过期 → 过期
+	for k, t := range tsCopy {
+		if t.IsZero() {
+			continue
+		}
+		// 状态寄存器新鲜度记在 "status_regs:<寄存器名>" 下, 但其原始字节存在
+		// snap["status_regs"][<json key>] 里, 需特殊映射才能判断本轮是否缺失,
+		// 否则顶层 snap[k] 恒为不存在 → 新鲜寄存器也会被误报。
+		var missing bool
+		if strings.HasPrefix(k, "status_regs:") {
+			name := strings.TrimPrefix(k, "status_regs:")
+			if key, ok := statusRegKeys[name]; ok {
+				v, present := regs[key]
+				missing = !present || v == nil
+			}
+		} else {
+			v, present := snap[k]
+			missing = !present || v == nil
+		}
+		if missing || now.Sub(t) > FieldStaleAge {
+			set[k] = true
+		}
+	}
+	// 2) 关键寄存器首次缺失 (从未读到) → 同样标出, 使缺项可见
+	for _, fk := range firstMissingStatusRegs(snap) {
+		set[fk] = true
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// firstMissingStatusRegs 返回"从未成功读到、且本轮原始字节缺失"的关键寄存器记时 key。
+// 仅在快照含 status_regs 时判断 (真实 readAll 总会产生该键; 简化快照不受影响)。
+func firstMissingStatusRegs(snap map[string]any) []string {
+	regs, hasRegs := snap["status_regs"].(map[string]any)
+	if !hasRegs {
+		return nil
+	}
+	fieldFresh.Lock()
+	defer fieldFresh.Unlock()
+	out := make([]string, 0)
+	for _, name := range requiredStatusRegs {
+		fk := statusRegFreshKey(name)
+		if _, everRead := fieldFresh.ts[fk]; everRead {
+			continue // 曾读到 → 属"过期"而非"未知"
+		}
+		key := statusRegKeys[name]
+		if v, present := regs[key]; !present || v == nil {
+			out = append(out, fk)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// unknownFieldList 列出"从未成功读到、本轮仍缺失"的关键寄存器 (首次缺失 = 未知),
+// 供前端把这类字段显示为"未知", 与 staleFieldList 中"曾读到后过期"的字段区分开。
+func unknownFieldList(snap map[string]any) []string {
+	return firstMissingStatusRegs(snap)
+}
+
+// snapshotOK 由合并后的快照判定 ok: 输出电压与状态寄存器都必须是近期真实读到的新鲜值,
+// 且输出电压正常、详细状态寄存器无锁存故障。由旧值/计算值补齐或已过期的字段一律不算正常,
+// 避免 VOUT 持续读失败时页面长期显示"正常"且不标过期。
+func snapshotOK(s map[string]any, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	// 输出电压必须新鲜 (不能用过期旧值或 POUT/IOUT 推算值判定健康)
+	if !fieldIsFresh("vout", now) {
+		return false
+	}
+	if v, ok := s["vout"].(float64); !ok || v <= 1 {
+		return false
+	}
+	// 详细状态寄存器必须全部可读: 任一关键寄存器缺失就无法确认无故障, 不能判正常。
+	// 不采信其它寄存器的时间 —— 只有 STATUS_VOUT 可读而 STATUS_FANS 缺失时, 同样不能
+	// 把空故障列表当作正常。
+	for _, name := range requiredStatusRegs {
+		if !fieldIsFresh(statusRegFreshKey(name), now) {
+			return false
+		}
+	}
+	if regs, ok := s["status_regs"].(map[string]any); ok {
+		if f, ok := regs["fault"].([]string); ok && len(f) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // StartStatusRefresher 启动状态快照后台刷新循环 (两个入口各调一次)。
 // ctx 取消后循环退出，避免 goroutine 泄漏。
+// goroutine 用 runtime.LockOSThread 绑定到一个 OS 线程 (M), 独占 CPU 时间片 ——
+// 压力测试在同一个进程里起忙循环 goroutine 打满其它 M 线程时, 这个刷新协程仍能稳定拿到
+// 调度时间, bitbang 的 100μs time.Sleep 时序不会被调度抖动拖垮。
+// 前提: 调用方需保证至少留 1 个 M 给本协程 (stress worker 数应 ≤ NumCPU-1)。
 func StartStatusRefresher(bus *Bus, ctx context.Context) {
 	go func() {
+		runtime.LockOSThread()
 		for {
 			select {
 			case <-ctx.Done():
@@ -64,23 +325,52 @@ func StartStatusRefresher(bus *Bus, ctx context.Context) {
 	}()
 }
 
-// cachedStatus 优先回状态快照; 快照缺失/过期时回退实时读取
+// cachedStatus 永远返回状态快照, 不回退实时读。
+//
+// 为什么不回退 readAll:
+//   refresh goroutine 持 bus.mu 做 bitbang 时 (正常约 50-150ms, busReset 期间 50ms+50ms),
+//   任何 HTTP handler 的 readAll 都会被阻塞在 bus.mu 上, 高负载下可能被拖到数百毫秒甚至
+//   超过客户端 fetch timeout → 前端显示 "断链/获取不到"。
+//   快照由 refresh goroutine 每 3 秒稳定刷新, 永远不会过期 (最多旧 3 秒, 用户无感)。
+//   只有刚启动快照还没刷出来时才安全回退一次 —— 此时 refresh goroutine 也刚开始, 不太
+//   可能与 HTTP handler 竞争 bus.mu。
 func cachedStatus(bus *Bus) map[string]any {
 	statusMu.Lock()
 	snap, age := statusSnap, time.Since(statusTs)
 	statusMu.Unlock()
-	if snap != nil && age <= StatusSnapshotMaxAge {
-		return snap
+	if snap != nil {
+		// 浅拷贝 + stale 标记 —— 原快照是 refresh goroutine 写的 map, 直接改会竞态
+		stale := age > StatusSnapshotStaleAge
+		out := make(map[string]any, len(snap)+2)
+		for k, v := range snap {
+			out[k] = v
+		}
+		out["stale"] = stale
+		if stale {
+			out["stale_age"] = age.Round(time.Second).String()
+		}
+		return out
 	}
-	return readAll(bus) // 回退: 快照未就绪/过期时实时读
+	// 启动期: 快照未就绪 → 安全回退一次 (此时 refresh 也刚开始, 竞争概率极低)。
+	// 与后台刷新路径保持一致: ok 用新鲜度感知的 snapshotOK, 并补 stale_fields。
+	snap = readAll(bus)
+	if snap != nil {
+		now := time.Now()
+		snap["ok"] = snapshotOK(snap, now)
+		snap["stale_fields"] = staleFieldList(snap, now)
+		snap["unknown_fields"] = unknownFieldList(snap)
+		snap["stale"] = false
+	}
+	return snap
 }
 
 // ---------------- 参数读取 ----------------
 
-// emptyStatus 生成全空的 /api/status JSON (err 为错误码)
+// emptyStatus 生成全空的 /api/status JSON (err 为错误码)。
+// stale=false —— 这是实时读结果 (不是快照), stale 判定只在 cachedStatus 里做。
 func emptyStatus(err string) map[string]any {
-	return map[string]any{
-		"ok": false, "error": err,
+	return attachAlert(map[string]any{
+		"ok": false, "error": err, "stale": false,
 		"vin": nil, "vout": nil, "iout": nil, "pin": nil, "pout": nil,
 		"iin": nil, "iin_calc": nil, "pf": nil,
 		"efficiency": nil, "temp1": nil, "temp2": nil, "fan": nil,
@@ -88,7 +378,105 @@ func emptyStatus(err string) map[string]any {
 		"ts":          time.Now().Unix(),
 		"app_version": AppVersion,
 		"mfr_id":      "", "mfr_model": "", "mfr_rev": "",
+	})
+}
+
+// attachAlert 把 SMBALERT# 监测状态并入状态快照 (未启用时 enabled=false)
+func attachAlert(m map[string]any) map[string]any {
+	if alertMon == nil {
+		m["alert"] = map[string]any{"enabled": false, "active": false, "count": 0}
+	} else {
+		m["alert"] = alertMon.Brief()
 	}
+	return m
+}
+
+// statusWordGarbage 识别总线丢帧读到的垃圾 STATUS_WORD:
+//   - 高字节全 1 (0xFF00~0xFFFF): 从机中途掉线, SDA 被上拉电阻拉高的典型表现
+//   - 摘要位整组置 1 (0x1F00): MFR/PSOK/FANS/OTHER/UNKNOWN 同时告警, 但没有任何
+//     VOUT/IOUT/INPUT 故障 —— 物理上不可能
+//
+// 真实电源即使出故障, 也不会出现上述组合, 因此可安全判为无效读。
+func statusWordGarbage(sw uint16) bool {
+	if sw&0xFF00 == 0xFF00 {
+		return true
+	}
+	if sw&0x1F00 == 0x1F00 {
+		return true
+	}
+	return false
+}
+
+// impossibleValue 判断遥测值是否为物理上不可能由电源产生的总线垃圾。
+// 只拦截物理不可能值; 超出正常范围但物理可能的值 (如 vout=13.5V 过压、temp=90°C、fan=0 停转)
+// 必须保留并交由状态字/详细故障寄存器/ok 暴露 —— 真实故障绝不能用旧值掩盖。
+func impossibleValue(key string, v float64) bool {
+	switch key {
+	case "vout": // 12V 输出: 负值或 >20V 物理不可能; 0V/低压不拦 (可能是真实掉电)
+		return v < 0 || v > 20
+	case "vin": // 交流输入: 负值或 >300V 不可能
+		return v < 0 || v > 300
+	case "iout", "iin": // 550W/12V≈46A, 负值或 >200A 不可能
+		return v < 0 || v > 200
+	case "pin", "pout": // 额定 550W, 负值或 >2000W 不可能
+		return v < 0 || v > 2000
+	case "temp1", "temp2": // 传感器量程外
+		return v < -40 || v > 150
+	case "fan": // 负转速或 >30000RPM 不可能
+		return v < 0 || v > 30000
+	}
+	return false
+}
+
+// valueSanitizer 记录各字段连续读到相同物理不可能值的轮次 (用于持续异常直通)
+var valueSanitizer = struct {
+	sync.Mutex
+	streak map[string]int
+	last   map[string]float64
+}{streak: make(map[string]int), last: make(map[string]float64)}
+
+// garbageValuePassThrough: 同一字段连续 N 轮读到完全相同的物理不可能值 → 不再吞, 直通暴露。
+// 偶发总线垃圾重读即恢复; 持续不变的异常值说明可能是真实硬件/解码异常, 必须让用户看到。
+const garbageValuePassThrough = 3
+
+// sanitizeValue 清洗单个遥测值:
+//  1. 正常值直接通过, 并清零该字段连续异常计数;
+//  2. 物理不可能值先对同寄存器重读一次, 重读正常则用新值 (偶发总线垃圾的典型表现);
+//  3. 重读仍异常则计 garbage_value 并置 nil, mergeSnapshot 会用上一轮正常值补齐;
+//  4. 同一字段连续 garbageValuePassThrough 轮读到完全相同的异常值 → 直通暴露, 不吞。
+func sanitizeValue(key string, v *float64, reread func() *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	if !impossibleValue(key, *v) {
+		valueSanitizer.Lock()
+		valueSanitizer.streak[key] = 0
+		valueSanitizer.Unlock()
+		return v
+	}
+	if v2 := reread(); v2 != nil {
+		if !impossibleValue(key, *v2) {
+			valueSanitizer.Lock()
+			valueSanitizer.streak[key] = 0
+			valueSanitizer.Unlock()
+			return v2
+		}
+		v = v2
+	}
+	NoteGarbageValue()
+	valueSanitizer.Lock()
+	defer valueSanitizer.Unlock()
+	if last, ok := valueSanitizer.last[key]; ok && last == *v {
+		valueSanitizer.streak[key]++
+	} else {
+		valueSanitizer.streak[key] = 1
+	}
+	valueSanitizer.last[key] = *v
+	if valueSanitizer.streak[key] >= garbageValuePassThrough {
+		Logf("status: %s 连续 %d 轮读到相同物理不可能值 %.3f, 按持续异常直通暴露", key, valueSanitizer.streak[key], *v)
+		return v
+	}
+	return nil
 }
 
 // readAll 实时读一轮电源全部参数并组装 /api/status JSON
@@ -104,21 +492,102 @@ func readAll(b *Bus) map[string]any {
 		return emptyStatus("no-gpio")
 	}
 	sw := b.readWord(Cmd["STATUS_WORD"])
+	// 状态字可信度校验: 总线丢帧时从机会中途掉线、SDA 被上拉拉高, 读到 0xFF00/0xFF0F
+	// 这类"高字节全 1"或摘要位整组置 1 的垃圾值。真实电源不可能在输出正常时同时报出
+	// 所有故障类别, 所以判为无效并重读一次; 仍无效就丢弃, 不作为故障依据。
+	if sw != nil && statusWordGarbage(*sw) {
+		NoteGarbageWord()
+		if sw2 := b.readWord(Cmd["STATUS_WORD"]); sw2 != nil && !statusWordGarbage(*sw2) {
+			sw = sw2
+		} else {
+			sw = nil
+		}
+	}
 	var statusRaw any
-	var okFlag any
 	if sw != nil {
 		statusRaw = fmt.Sprintf("%04X", *sw)
-		okFlag = *sw == 0x0000
+		markFieldFresh("status_raw") // 状态字本轮读到 → 记录新鲜度 (供 stale_fields 标过期)
 	}
-	vin := linear11Ptr(b.readWord(Cmd["READ_VIN"]))
-	iin := linear11Ptr(b.readWord(Cmd["READ_IIN"]))
-	vout := readVoutReal(b) // 用 VOUT_MODE 指数解码
-	iout := linear11Ptr(b.readWord(Cmd["READ_IOUT"]))
-	pin := linear11Ptr(b.readWord(Cmd["READ_PIN"]))
-	pout := linear11Ptr(b.readWord(Cmd["READ_POUT"]))
-	t1 := linear11Ptr(b.readWord(Cmd["READ_T1"]))
-	t2 := linear11Ptr(b.readWord(Cmd["READ_T2"]))
-	fan := linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
+	vin := sanitizeValue("vin", linear11Ptr(b.readWord(Cmd["READ_VIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_VIN"]))
+	})
+	iin := sanitizeValue("iin", linear11Ptr(b.readWord(Cmd["READ_IIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_IIN"]))
+	})
+	vout := sanitizeValue("vout", readVoutReal(b), func() *float64 { return readVoutReal(b) }) // 用 VOUT_MODE 指数解码
+	// 详细状态寄存器: 展示电源状态与告警/故障位 (读失败的寄存器留空)。
+	// 按寄存器单独记新鲜度: 只有本轮真实读到的寄存器才标记, 读失败的不沿用其它寄存器
+	// 的时间 —— 否则只要任一寄存器可读就把整组当新鲜, snapshotOK 会把空故障列表当正常。
+	rawRegs := readStatusRegs(b)
+	for _, name := range requiredStatusRegs {
+		if v, ok := rawRegs[name]; ok && v != nil {
+			markFieldFresh(statusRegFreshKey(name))
+		}
+	}
+	statusRegs := decodeStatusRegs(rawRegs, sw, vout)
+	// 一致性校验: STATUS_WORD 的摘要位 (bit15~8) 是芯片根据详细寄存器自动生成的。
+	// 状态字全零却读到故障/告警位 = 详细寄存器这次也读到了丢帧垃圾, 丢弃这些位,
+	// 否则会出现"风扇 2784 RPM 却报风扇故障"这类误告警。
+	if sw != nil && *sw == 0 {
+		if f, _ := statusRegs["fault"].([]string); len(f) > 0 {
+			statusRegs["fault"] = []string{}
+		}
+		if w, _ := statusRegs["warn"].([]string); len(w) > 0 {
+			statusRegs["warn"] = []string{}
+		}
+	}
+	iout := sanitizeValue("iout", linear11Ptr(b.readWord(Cmd["READ_IOUT"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_IOUT"]))
+	})
+	pin := sanitizeValue("pin", linear11Ptr(b.readWord(Cmd["READ_PIN"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_PIN"]))
+	})
+	pout := sanitizeValue("pout", linear11Ptr(b.readWord(Cmd["READ_POUT"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_POUT"]))
+	})
+	t1 := sanitizeValue("temp1", linear11Ptr(b.readWord(Cmd["READ_T1"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_T1"]))
+	})
+	t2 := sanitizeValue("temp2", linear11Ptr(b.readWord(Cmd["READ_T2"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_T2"]))
+	})
+	fan := sanitizeValue("fan", linear11Ptr(b.readWord(Cmd["READ_FAN1"])), func() *float64 {
+		return linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
+	})
+	// 按字段记录本轮成功读取的时间戳 (直接读到的非空值才算, 推算值/旧值补齐不算)。
+	// snapshotOK 只采信新鲜 vout 与 status_regs; stale_fields 据此标出过期/缺失字段。
+	if vin != nil {
+		markFieldFresh("vin")
+	}
+	if iin != nil {
+		markFieldFresh("iin")
+	}
+	if vout != nil {
+		markFieldFresh("vout")
+	}
+	if iout != nil {
+		markFieldFresh("iout")
+	}
+	if pin != nil {
+		markFieldFresh("pin")
+	}
+	if pout != nil {
+		markFieldFresh("pout")
+	}
+	if t1 != nil {
+		markFieldFresh("temp1")
+	}
+	if t2 != nil {
+		markFieldFresh("temp2")
+	}
+	if fan != nil {
+		markFieldFresh("fan")
+	}
+	// 风扇当前占空比 (FAN_COMMAND_1 读回): 自动模式下由固件写入目标值, 供界面展示只读滑杆
+	var fanDuty any
+	if d := b.fanDutyPct(); d != nil {
+		fanDuty = *d
+	}
 
 	var eff any
 	if pin != nil && pout != nil && *pin > 0 {
@@ -147,20 +616,25 @@ func readAll(b *Bus) map[string]any {
 	if voutFinal == nil {
 		voutFinal = calcVout
 	}
-	return map[string]any{
-		"ok": okFlag, "status_raw": statusRaw,
+	// ok 语义 = "通信成功且输出正常", 不再要求 STATUS_WORD 全零:
+	// 非关键状态位或一次丢帧不应让整页显示无数据; 真实故障由 status_regs.fault 表达。
+	faults, _ := statusRegs["fault"].([]string)
+	okFlag := vout != nil && *vout > 1 && len(faults) == 0
+	return attachAlert(map[string]any{
+		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,
 		"iout": fval(iout), "iin": fval(iin), "iin_calc": iinCalc,
 		"pin": fval(pin), "pout": fval(pout),
 		"efficiency": eff, "pf": pf,
-		"temp1": fval(t1), "temp2": fval(t2), "fan": fval(fan),
+		"temp1": fval(t1), "temp2": fval(t2), "fan": fval(fan), "fan_duty": fanDuty,
 		"mfr_id": mfrID, "mfr_model": mfrModel,
 		"fan_mode":    b.fanModeNow(),
 		"bus":         "gpio",
 		"addr":        fmt.Sprintf("0x%02X", b.addr),
 		"ts":          time.Now().Unix(),
 		"app_version": AppVersion,
-	}
+		"bitbang":     BitbangStats(),
+	})
 }
 
 // ---------------- HTTP 服务 ----------------
@@ -254,6 +728,21 @@ func (s *AppServer) serveStatic(w http.ResponseWriter, path string) {
 	s.send(w, 200, data, ctype)
 }
 
+// saveConfig 把当前针脚配置 (PSCL/PSDA/告警) 写入 crps.json。
+// alert_pin 为空 (未启用) 时省略该字段, 与"缺省即未启用"的读取约定一致。
+func (s *AppServer) saveConfig() error {
+	scl, sda := s.Bus.pinNames()
+	cfg := map[string]string{"scl_pin": scl, "sda_pin": sda}
+	if a := s.Bus.alertPinName(); a != "" {
+		cfg["alert_pin"] = a
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(s.ConfigPath, data, 0644)
+}
+
 // doGet 分发 GET 请求到各 API 端点 (非 /api/ 路径回落静态文件)
 func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 	ctx := r.Context()
@@ -272,6 +761,13 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 		} else {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-energy"}, "application/json")
 		}
+	case "/api/alerts":
+		// SMBALERT# 告警历史 (只读; 清零走 POST /api/alerts)
+		if alertMon == nil {
+			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
+			return
+		}
+		s.send(w, 200, alertMon.Snapshot(), "application/json")
 	case "/api/log":
 		// 下载运行日志 (可能含硬件信息, 与写操作同级要求管理员)。
 		// O_NOFOLLOW 拒绝符号链接 (/tmp 多用户可写, 防 root 被劫持读任意文件);
@@ -309,6 +805,7 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 				"ok":          true,
 				"scl_pin":     scl,
 				"sda_pin":     sda,
+				"alert_pin":   s.Bus.alertPinName(),
 				"pins":        UIPins,
 				"connected":   s.Bus.isOK(),        // 仅 GPIO 方向是否 OK
 				"readable":    s.Bus.readable(ctx), // 真实能否读到电源数据 (TTL 缓存)
@@ -432,21 +929,38 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		if v, ok := body["sda_pin"].(string); ok {
 			sdaPtr = &v
 		}
+		var alertPtr *string // 允许显式传空串停用; 字段缺省时保持原设置
+		if v, ok := body["alert_pin"].(string); ok {
+			alertPtr = &v
+		}
 		ok, msg := s.Bus.reconfigure(sclPtr, sdaPtr)
+		if ok && alertPtr != nil {
+			// 告警针脚与 SCL/SDA 冲突或方向写失败必须如实报失败, 不得静默忽略
+			var aok bool
+			var amsg string
+			if alertMon != nil {
+				aok, amsg = alertMon.SetPin(*alertPtr)
+			} else {
+				aok, amsg = s.Bus.SetAlertPin(*alertPtr)
+			}
+			if !aok {
+				s.send(w, 200, map[string]any{
+					"ok": false, "msg": "PSCL/PSDA 已应用, 但告警针脚设置失败: " + amsg,
+					"scl_pin": sclPtr, "sda_pin": sdaPtr, "alert_pin": s.Bus.alertPinName(),
+				}, "application/json")
+				return
+			}
+		}
 		if ok && s.ConfigPath != "" {
-			scl, sda := s.Bus.pinNames()
-			cfg := map[string]string{"scl_pin": scl, "sda_pin": sda}
-			if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-				if err := os.WriteFile(s.ConfigPath, data, 0644); err != nil {
-					Logf("GPIO 配置写盘失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端, 不回显路径
-					msg = "已应用, 但配置保存失败"
-				}
+			if err := s.saveConfig(); err != nil {
+				Logf("GPIO 配置写盘失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端, 不回显路径
+				msg = "已应用, 但配置保存失败"
 			}
 		}
 		scl, sda := s.Bus.pinNames()
 		s.send(w, 200, map[string]any{
 			"ok": ok, "msg": msg,
-			"scl_pin": scl, "sda_pin": sda,
+			"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
 		}, "application/json")
 	case "/api/detect":
 		if s.Bus == nil {
@@ -471,7 +985,7 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 				return
 			}
 			s.send(w, 200, map[string]any{
-				"ok": false, "found": false, "cleanup_ok": true,
+				"ok": false, "found": false,
 				"msg": "未探测到电源接线, 请检查线缆后重试",
 			}, "application/json")
 			return
@@ -493,20 +1007,34 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		saved := true
 		resultMsg := "自动探测到接线 PSCL=" + scl + " PSDA=" + sda + "，已应用并保存"
 		if s.ConfigPath != "" {
-			cs, cd := s.Bus.pinNames()
-			cfg := map[string]string{"scl_pin": cs, "sda_pin": cd}
-			if data, err := json.MarshalIndent(cfg, "", "  "); err == nil {
-				if err := os.WriteFile(s.ConfigPath, data, 0644); err != nil {
-					Logf("已探测到, 但配置保存失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端
-					saved = false
-					resultMsg = "已应用 PSCL=" + scl + " PSDA=" + sda + "，但配置保存失败，重启后会丢失"
-				}
+			if err := s.saveConfig(); err != nil {
+				Logf("已探测到, 但配置保存失败 (%s): %v", s.ConfigPath, err) // 完整错误只记服务端
+				saved = false
+				resultMsg = "已应用 PSCL=" + scl + " PSDA=" + sda + "，但配置保存失败，重启后会丢失"
 			}
 		}
 		s.send(w, 200, map[string]any{
 			"ok": true, "found": true, "applied": true, "saved": saved,
 			"scl_pin": scl, "sda_pin": sda, "msg": resultMsg,
 		}, "application/json")
+	case "/api/alerts":
+		if alertMon == nil {
+			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
+			return
+		}
+		body := s.jsonBodyOrReject(w, r)
+		if body == nil {
+			return // 非法/超限 body 已回 400/413
+		}
+		if action, _ := body["action"].(string); action == "reset" {
+			if err := alertMon.Reset(); err != nil { // 内存已清但落盘失败: 如实报错, 避免重启后旧记录复活
+				s.send(w, 500, map[string]any{"ok": false, "error": "alerts-save-failed"}, "application/json")
+				return
+			}
+			s.send(w, 200, map[string]any{"ok": true, "msg": "告警记录已清零"}, "application/json")
+		} else {
+			s.send(w, 200, map[string]any{"ok": false, "error": "unknown-action"}, "application/json")
+		}
 	case "/api/energy":
 		if energyStats == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-energy"}, "application/json")

@@ -61,7 +61,7 @@
     { key: "pin", label: "输入功率", unit: "W", fmt: "%.1f", w: "%.1f" },
     { key: "pf", label: "功率因数", unit: "", fmt: "%.3f", w: "%.3f" },
     { key: "pout", label: "输出功率", unit: "W", fmt: "%.1f", w: "%.1f" },
-    { key: "efficiency", label: "效率", unit: "%", fmt: "%.1f", w: "%.1f" },
+    { key: "efficiency", label: "转换效率", unit: "%", fmt: "%.1f", w: "%.1f" },
     { key: "temp1", label: "进风口温度", unit: "°C", fmt: "%.1f", w: "%.1f" },
     { key: "temp2", label: "出风口温度", unit: "°C", fmt: "%.1f", w: "%.1f" },
   ];
@@ -79,19 +79,32 @@
 
   var grid = $("metrics");
 
-  // buildGrid 按 METRIC_DEFS 生成参数卡片网格
+  // 参数分组 (上位机风: 输入/输出两张组卡; 温度与风扇在静态卡里与风扇控制合并)
+  var METRIC_GROUPS = [
+    { title: "输入", keys: ["vin", "iin", "pin", "pf"] },
+    { title: "输出", keys: ["vout", "iout", "pout", "efficiency"] },
+  ];
+
+  // buildGrid 按 METRIC_GROUPS 生成分组参数卡; 瓷砖 id 仍为 m-<key>, setMetric 不变
   function buildGrid() {
     grid.innerHTML = "";
-    METRIC_DEFS.forEach(function (m) {
-      var c = document.createElement("div");
-      c.className = "card";
-      c.id = "m-" + m.key;
-      c.innerHTML =
-        '<div class="label">' + m.label + "</div>" +
-        '<div class="value"><span class="num">--</span><span class="unit">' + m.unit + "</span></div>" +
-        (m.key === "pf" ? '<div class="pf-bar"><div class="pf-fill" id="pf-fill"></div></div>' : "") +
-        '<div class="extra"></div>';
-      grid.appendChild(c);
+    METRIC_GROUPS.forEach(function (g) {
+      var card = document.createElement("div");
+      card.className = "group-card";
+      var html = '<div class="card-title">' + g.title + "</div>" +
+        '<div class="grid-metrics">';
+      g.keys.forEach(function (key) {
+        var m = METRIC_DEFS.find(function (d) { return d.key === key; });
+        if (!m) return;
+        html +=
+          '<div class="metric" id="m-' + m.key + '">' +
+          '<div class="lbl">' + m.label + "</div>" +
+          '<div class="val"><span class="num">--</span><span class="unit">' + m.unit + "</span></div>" +
+          '<div class="extra"></div></div>';
+      });
+      html += "</div>";
+      card.innerHTML = html;
+      grid.appendChild(card);
     });
   }
 
@@ -126,6 +139,9 @@
     var wasOk = document.body.classList.contains("cfg-ok");
     var nowOk = !data.error && data.ok != null;
     document.body.classList.toggle("cfg-ok", nowOk);
+    // 记住配置状态: 只升不降 —— 一旦确认过已配置, 下次打开首帧骨架就按已配置(高)渲染,
+    // 避免瞬时 I2C 读失败 (ok:null) 把状态降级成矮骨架, 导致 iframe load 先测到矮高度出现半屏。
+    if (nowOk) { try { localStorage.setItem("crps-cfg", "1"); } catch (e) { /* 不可用则跳过 */ } }
     if (nowOk && !wasOk) pollEnergy(); // 刚显示: canvas 离开 display:none, 立即补拉耗电渲染, 不等 10s 轮询
     $("status-banner").classList.remove("net-err");
     METRIC_DEFS.forEach(function (m) {
@@ -140,59 +156,99 @@
       }
       setMetric(m.key, v, m.fmt, extra);
     });
-    // 功率因数动态条: 宽度/颜色随负载实时变化
-    var pfFill = $("pf-fill");
-    if (pfFill && data.pf != null) {
-      pfFill.style.width = Math.min(100, Math.max(0, data.pf * 100)) + "%";
-      pfFill.style.background = data.pf >= 0.95 ? "#22c55e" : data.pf >= 0.85 ? "#f59e0b" : "#ef4444";
-    }
-    // 风扇转速只显示在风扇控制区(避免与上方参数网格重复)
+    // 风扇转速: 合并卡里只显示这一处
     $("fan-rpm").textContent = fmt(data.fan, "%.0f");
+    // 自动模式只读滑杆: 位置/数值取电源回读的实际占空比, 读不到时显示 --%
+    if (autoSlider && autoPct) {
+      if (typeof data.fan_duty === "number") {
+        var duty = Math.round(data.fan_duty);
+        autoSlider.value = String(duty);
+        autoPct.textContent = duty + "%";
+      } else {
+        autoSlider.value = "0";
+        autoPct.textContent = "--%";
+      }
+    }
+    // 实时功率卡与侧边栏「输入功率」同源同快照, 避免两处数字对不上 (显耗电统计轮询滞后)
+    if (typeof data.pin === "number") $("en-power").textContent = data.pin.toFixed(1);
     if (data.fan_mode) { lastKnownMode = data.fan_mode; setModeUI(data.fan_mode); }
 
     var ok = data.ok === true;
+    var al = data.alert || {};
+    var alertOn = !!(al.enabled && al.active);
     var bannerText;
     if (data.error === "gpio-not-configured") {
-      bannerText = "尚未设置 GPIO 引脚，请在上方配置 PSCL / PSDA";
+      bannerText = "尚未选择引脚，请先在上方配置 PSCL / PSDA";
     } else if (data.error === "no-gpio") {
-      bannerText = "未检测到电源(GPIO) 连接";
+      bannerText = "未检测到电源，请检查供电与接线";
     } else if (ok) {
-      bannerText = "电源状态正常";
+      bannerText = "电源工作正常";
     } else {
-      bannerText = "电源异常 / 状态字 0x" + (data.status_raw || "????");
+      bannerText = "电源工作异常，请检查输入与接线";
     }
+    if (alertOn) bannerText += " · 检测到告警信号"; // 硬线中断优先提示, 不等状态字变化
     setBanner(ok, bannerText);
-    $("status-banner").className = "status-banner " + (ok ? "ok" : "err");
+    $("status-banner").className = "status-banner " + (ok && !alertOn ? "ok" : "err");
 
     // 更新头部连接状态文案
     var sub;
     if (data.error === "gpio-not-configured") {
-      sub = "GPIO 未配置，等待设置 PSCL/PSDA";
+      sub = "尚未选择引脚，请先配置";
     } else if (data.error === "no-gpio") {
-      sub = "PMBus 未检测到电源 (GPIO)";
+      sub = "未检测到电源";
     } else if (ok) {
-      sub = "PMBus 已连接";
+      sub = "已连接电源";
     } else {
-      sub = "PMBus 连接异常 (0x" + (data.status_raw || "????") + ")";
+      sub = "电源连接异常";
     }
     $("header-sub").textContent = sub;
 
     if (data.mfr_id || data.mfr_model) {
-      $("mfr-info").innerHTML =
-        '<span class="k">厂商</span> ' + esc(data.mfr_id || "--") +
-        '<br><span class="k">型号</span> ' + esc(data.mfr_model || "--");
+      // header 右侧设备摘要 (上位机风)
+      $("device-info").textContent = (data.mfr_id || "") +
+        (data.mfr_id && data.mfr_model ? " · " : "") + (data.mfr_model || "");
     }
-    $("ts").textContent = "更新于 " + (new Date(data.ts * 1000).toLocaleTimeString());
+    // header 连接指示点与横幅状态同步
+    var connDot = $("conn-dot");
+    if (connDot) connDot.className = "dot " + (ok && !alertOn ? "ok" : "err");
+    updateAlertBtn(al);
+    // 状态徽章: 输入/风扇/温度细分项 (整体电源状态由横幅文案表达, 不重复显示)
+    var sb = $("status-badges");
+    if (sb) {
+      if (data.status_raw) {
+        var t1 = typeof data.temp1 === "number" ? data.temp1 : null;
+        var t2 = typeof data.temp2 === "number" ? data.temp2 : null;
+        var tMax = Math.max(t1 || 0, t2 || 0);
+        var tempOk = tMax > 0 && tMax < 70;
+        var fanOk = typeof data.fan === "number" && data.fan > 0;
+        // 输出就绪排在「输入」之后; 寄存器读不到时不显示该项
+        var voutHtml = "";
+        if (data.status_regs) {
+          var ready = data.status_regs.vout_ready !== false;
+          voutHtml = '<span class="badge ' + (ready ? "ok" : "err") + '" title="电源输出是否就绪">' +
+            (ready ? "输出就绪" : "输出未就绪") + "</span>";
+        }
+        // 整体电源状态已由横幅文案表达, 徽章只显示横幅没有的细分项
+        sb.innerHTML =
+          '<span class="badge ' + (ok ? "ok" : "err") + '" title="输入电压 ' + fmt(data.vin, "%.1f") + ' V">输入' + (ok ? "正常" : "异常") + "</span>" +
+          voutHtml +
+          '<span class="badge ' + (fanOk ? "ok" : "warn") + '" title="转速 ' + fmt(data.fan, "%.0f") + ' RPM">风扇' + (fanOk ? "正常" : "停转") + "</span>" +
+          '<span class="badge ' + (tempOk ? "ok" : "warn") + '" title="进风 ' + fmt(data.temp1, "%.1f") + '°C / 出风 ' + fmt(data.temp2, "%.1f") + '°C">温度' + (tempOk ? "正常" : "偏高") + "</span>";
+      } else {
+        sb.innerHTML = "";
+      }
+    }
+    renderStatusDetail(data.status_regs);
+    $("ts").textContent = "更新于 " + (new Date(data.ts * 1000)).toLocaleTimeString();
     // GPIO 提示跟随最新连接状态: 已配置但读不到电源数据(断电/拔线/总线异常)时同步红字,
     // 恢复后回到绿字——否则 loadGpioConfig 的旧快照会在断线后一直显示"当前接线可读"。
-    // 未配置态由 loadGpioConfig 引导, 不在此覆盖; 写盘失败告警 (gpioSaveWarn) 与
-    // 探测清理失败告警 (gpioCleanupWarn) 优先保留, 轮询不得覆盖。
-    if (!gpioSaveWarn && !gpioCleanupWarn && data.error !== "gpio-not-configured") {
+    // 未配置态由 loadGpioConfig 引导, 不在此覆盖; 写盘失败告警 (gpioSaveWarn) 优先保留。
+    if (!gpioSaveWarn && data.error !== "gpio-not-configured") {
       if (data.ok === true) {
         gpioMsgShow(true, "当前接线可读（已读到电源数据）");
       } else if (data.ok === false && data.status_raw) {
         // 接线可读但电源报告状态字告警（如风扇/温度位非零）, 通信并未断开
-        gpioMsgShow(false, "接线可读，但电源状态字异常 (0x" + data.status_raw + ")");
+        gpioMsgShow(false, "接线正常，但电源报告了故障（状态 " + data.status_raw + "）");
       } else {
         // ok===null / undefined: readAll 未读到 STATUS_WORD, 通信链路中断
         gpioMsgShow(false, "未检测到电源：请检查 PSCL/PSDA 接线，或点「自动识别保存」重新识别");
@@ -201,11 +257,35 @@
     lastOk = data;
   }
 
-  // esc HTML 转义, 防注入
-  function esc(s) {
-    return String(s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
+  // ---- 电源状态 / 告警寄存器 / 故障寄存器 (PMBus 状态位) ----
+  var SD_WARN_DEFS = [
+    { id: "vin_uv", label: "Vin UV" }, { id: "vin_ov", label: "Vin OV" },
+    { id: "vout_uv", label: "Vout UV" }, { id: "vout_ov", label: "Vout OV" },
+    { id: "iout_oc", label: "Iout OC" }, { id: "pout_op", label: "Pout OP" },
+    { id: "ot", label: "OT" }, { id: "fan", label: "Fan" },
+  ];
+  var SD_FAULT_DEFS = SD_WARN_DEFS.concat([
+    { id: "memory", label: "Memory" }, { id: "comm", label: "Comm" },
+  ]);
+
+  // sdChips 渲染一组状态芯片: 未置位为灰, 置位按 kind 上色
+  function sdChips(box, defs, ids, cls) {
+    box.innerHTML = defs.map(function (d) {
+      var on = ids.indexOf(d.id) >= 0;
+      return '<span class="sd-chip' + (on ? " " + cls : "") + '">' + d.label + "</span>";
+    }).join("");
+  }
+
+  // renderStatusDetail 更新告警/故障寄存器面板; sr 缺失 (未配置/读失败) 时清空
+  function renderStatusDetail(sr) {
+    var warnBox = $("sd-warn"), faultBox = $("sd-fault");
+    if (!warnBox || !faultBox) return;
+    if (!sr) {
+      warnBox.innerHTML = faultBox.innerHTML = "";
+      return;
+    }
+    sdChips(warnBox, SD_WARN_DEFS, sr.warn || [], "warn");
+    sdChips(faultBox, SD_FAULT_DEFS, sr.fault || [], "err");
   }
 
   // setBanner 设置状态横幅样式与文案
@@ -222,7 +302,7 @@
       .then(render)
       .catch(function (e) {
         showNetErr("读取失败: " + e.message);
-        $("header-sub").textContent = "PMBus 连接异常";
+        $("header-sub").textContent = "电源连接异常";
       });
   }
 
@@ -233,17 +313,25 @@
   var modeAuto = $("mode-auto");
   var modeManual = $("mode-manual");
   var manualCtl = $("manual-ctl");
+  var autoCtl = $("auto-ctl");
+  var autoSlider = $("auto-slider");
+  var autoPct = $("auto-pct");
   var lastSent = null;
   var lastKnownMode = null; // 最近一次轮询确认的模式 (POST 失败回滚用)
   var modeGuardUntil = 0; // 用户刚操作模式后的保护期: 期间忽略服务器 fan_mode, 避免快照滞后把按钮拉回旧值跳动
 
   // applyModeUI 直接应用模式按钮 UI, 不看保护期 (POST 成功/失败回滚走这里, 立即生效)
+  // 两种模式各有一条同高的滑杆行, 互斥显示: 手动可拖动, 自动只读显示电源实际占空比
   function applyModeUI(mode) {
-    modeAuto.classList.toggle("active", mode === "auto");
-    modeManual.classList.toggle("active", mode === "manual");
-    // .hidden 带 !important，只写行内 display 压不过，必须同步增删类
-    manualCtl.classList.toggle("hidden", mode !== "manual");
-    manualCtl.style.display = mode === "manual" ? "flex" : "none";
+    var manual = mode === "manual";
+    modeAuto.classList.toggle("active", !manual);
+    modeManual.classList.toggle("active", manual);
+    if (manualCtl) manualCtl.style.display = manual ? "flex" : "none";
+    if (autoCtl) autoCtl.style.display = manual ? "none" : "flex";
+    // 滑杆下方始终有一行说明文字: 无操作反馈时给默认提示, 不覆盖"正在设置/设置失败"等临时消息
+    if (!msg.textContent) {
+      msg.textContent = manual ? "拖动滑杆，松手立即生效。" : "自动模式：由电源温控调速";
+    }
   }
 
   // setModeUI 轮询入口应用模式 UI: 保护期内忽略快照旧值
@@ -258,7 +346,7 @@
   // sendFan 提交风扇设置 POST 并按结果更新 UI; 完成后补发连点期间记下的最新目标
   function sendFan(body, doneMsg) {
     fanBusy = true;
-    msg.className = "";
+    msg.className = "fan-msg";
     msg.textContent = "正在设置…";
     fetch("../api/crps/fan", {
       method: "POST",
@@ -269,7 +357,7 @@
       .then(function (d) {
         fanBusy = false;
         if (d.ok) {
-          msg.className = "ok";
+          msg.className = "fan-msg ok";
           lastKnownMode = d.mode;
           applyModeUI(d.mode);
           msg.textContent = doneMsg(d);
@@ -277,7 +365,7 @@
           clearTimeout(fanPollTimer);
           fanPollTimer = setTimeout(poll, 1300);
         } else {
-          msg.className = "err";
+          msg.className = "fan-msg err";
           lastSent = null; // 失败清零: 用户重选同一占空比时会重新发送
           if (lastKnownMode) applyModeUI(lastKnownMode);
           msg.textContent = "设置失败: " + (d.error || "未知错误");
@@ -286,7 +374,7 @@
       })
       .catch(function (e) {
         fanBusy = false;
-        msg.className = "err";
+        msg.className = "fan-msg err";
         lastSent = null; // 失败清零: 用户重选同一占空比时会重新发送
         if (lastKnownMode) applyModeUI(lastKnownMode);
         msg.textContent = "设置失败: " + e.message;
@@ -299,15 +387,15 @@
     applyModeUI(body.mode);
     if (fanBusy) {
       fanPending = { body: body, doneMsg: doneMsg };
-      msg.className = "";
+      msg.className = "fan-msg";
       msg.textContent = "正在设置…";
       return;
     }
     sendFan(body, doneMsg);
   }
 
-  // manualPct 取手动占空比: 滑条 min=11 (光宝固件 10% 是回自动触发值, 见 Bus.setFan);
-  // 防御旧缓存 HTML (min=10) 组合下仍给出 10, 导致后端按 auto 处理、UI 跳回自动
+  // manualPct 取手动占空比: 刻度仍是 0~100 (与自动滑轨一致), 但拖不到 11 以下
+  // (光宝固件 10% 是回自动触发值, 见 Bus.setFan; 0~10 一律抬到 11)
   function manualPct() {
     var pct = Math.max(11, parseInt(slider.value, 10) || 0);
     if (String(pct) !== slider.value) { slider.value = String(pct); pctLabel.textContent = pct + "%"; }
@@ -331,6 +419,8 @@
   });
 
   slider.addEventListener("input", function () {
+    // 刻度 0~100 (与自动滑轨一致), 但 0~10 这段滑不过去: 即时抬到 11
+    if ((parseInt(slider.value, 10) || 0) < 11) slider.value = "11";
     pctLabel.textContent = slider.value + "%";
   });
 
@@ -343,19 +433,124 @@
     });
   });
 
+  // ---- SMBALERT# 告警记录 ----
+  var alertBtn = $("alert-btn");
+  var alertMask = $("alert-mask");
+  var alertList = $("alert-list");
+  var alertMsgEl = $("alert-msg");
+  var alertActive = false;
+
+  // escHtml 转义服务端文本, 防注入
+  function escHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  // updateAlertBtn 刷新横幅告警按钮: 实时状态 + 累计条数合一, 告警中变红
+  function updateAlertBtn(al) {
+    if (!alertBtn) return;
+    alertActive = !!(al && al.enabled && al.active);
+    var n = al && typeof al.count === "number" ? al.count : 0;
+    var head = alertActive ? "告警中" : (al && al.enabled ? "无告警" : "告警记录");
+    alertBtn.textContent = head + " · " + (al && al.enabled ? "记录 " : "") + n;
+    alertBtn.classList.toggle("alert-on", alertActive);
+  }
+
+  // fmtEventTime 事件时间戳 -> HH:MM:SS 或 MM-DD HH:MM:SS (跨天)
+  function fmtEventTime(ts) {
+    var d = new Date(ts * 1000), now = new Date();
+    var p2 = function (n) { return String(n).padStart(2, "0"); };
+    var hms = p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
+    if (d.toDateString() === now.toDateString()) return hms;
+    return p2(d.getMonth() + 1) + "-" + p2(d.getDate()) + " " + hms;
+  }
+
+  // renderAlerts 渲染告警历史列表
+  function renderAlerts(d) {
+    if (!alertList) return;
+    if (!d || !d.ok) {
+      alertList.innerHTML = '<div class="alert-empty">无法读取告警记录</div>';
+      return;
+    }
+    if (!d.enabled) {
+      alertList.innerHTML = '<div class="alert-empty">尚未开启告警检测：在 GPIO 配置里选择「告警针脚」并保存后即可记录。</div>';
+      return;
+    }
+    var evs = d.events || [];
+    if (!evs.length) {
+      alertList.innerHTML = '<div class="alert-empty">暂无告警记录（电源一直工作正常）</div>';
+      return;
+    }
+    var html = "";
+    evs.forEach(function (e) {
+      var bad = e.type === "assert";
+      var detail = (e.reasons || []).join("、");
+      if (e.status_raw) detail = "状态 " + e.status_raw + (detail ? " · " + detail : "");
+      html += '<div class="alert-item ' + (bad ? "err" : "ok") + '">' +
+        '<span class="at">' + fmtEventTime(e.ts) + "</span>" +
+        '<span class="ab">' + (bad ? "告警" : "恢复") + "</span>" +
+        '<span class="ad">' + escHtml(detail || "--") + "</span></div>";
+    });
+    alertList.innerHTML = html;
+  }
+
+  // loadAlerts 拉取一次告警历史
+  function loadAlerts() {
+    fetch("../api/crps/alerts")
+      .then(function (r) { return r.json(); })
+      .then(renderAlerts)
+      .catch(function (e) {
+        if (alertList) alertList.innerHTML = '<div class="alert-empty">读取失败: ' + escHtml(e.message) + "</div>";
+      });
+  }
+
+  if (alertBtn && alertMask) {
+    alertBtn.addEventListener("click", function () {
+      alertMask.classList.remove("hidden");
+      if (alertMsgEl) alertMsgEl.textContent = "";
+      loadAlerts();
+    });
+    alertMask.addEventListener("click", function (e) {
+      if (e.target === alertMask) alertMask.classList.add("hidden");
+    });
+    var alertClose = $("alert-close");
+    if (alertClose) alertClose.addEventListener("click", function () {
+      alertMask.classList.add("hidden");
+    });
+    var alertClear = $("alert-clear");
+    if (alertClear) alertClear.addEventListener("click", function () {
+      if (!confirm("确定要清零全部告警记录吗？")) return;
+      if (alertMsgEl) alertMsgEl.textContent = "正在清零…";
+      fetch("../api/crps/alerts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reset" })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d && d.ok) {
+            if (alertMsgEl) alertMsgEl.textContent = "告警记录已清零";
+            loadAlerts();
+            poll();
+          } else {
+            if (alertMsgEl) alertMsgEl.textContent = "清零失败: " + ((d && d.error) || "未知错误");
+          }
+        })
+        .catch(function (e) {
+          if (alertMsgEl) alertMsgEl.textContent = "清零失败: " + e.message;
+        });
+    });
+  }
+
   // ---- GPIO 引脚配置 ----
   var sclSel = $("scl-pin");
   var sdaSel = $("sda-pin");
+  var alertSel = $("alert-pin");
   var gpioSave = $("gpio-save");
   var gpioMsg = $("gpio-msg");
   var gpioPins = [];
   var gpioSaveWarn = false; // 写盘失败告警存活标志: 置位期间 render 的轮询状态刷新不得覆盖告警
-  // gpioCleanupWarn 探测清理失败告警（独立保存，优先于普通连接状态）:
-  // cleanup_failed 表示扫描未命中且收尾清理失败, 针脚可能仍为输出——一次正常
-  // 轮询/配置回读只能说明当前接线可读, 不能证明扫描期间所有输出针脚已释放。
-  // 仅再次识别/手动保存成功、或服务端确认清理完成（未命中且无 cleanup_failed）
-  // 后才清除; 识别请求失败/应用失败等不确定结果一律保留。
-  var gpioCleanupWarn = "";
 
   // gpioMsgShow 显示 GPIO 配置区的提示消息 (ok/err 样式)
   function gpioMsgShow(ok, text) {
@@ -389,21 +584,33 @@
         });
         if (d.scl_pin && gpioPins.indexOf(d.scl_pin) >= 0) sclSel.value = d.scl_pin;
         if (d.sda_pin && gpioPins.indexOf(d.sda_pin) >= 0) sdaSel.value = d.sda_pin;
-        // 保存后刷新: 清理失败告警最优先 (针脚可能仍为输出, 普通连接状态不能
-        // 证明已释放), 其次写盘失败告警, 均不被连接状态覆盖
-        if (gpioCleanupWarn) {
-          gpioMsgShow(false, gpioCleanupWarn);
-        } else if (preserveWarn) {
+        // 告警针脚下拉: 首项"未启用"; 已被 PSCL/PSDA 占用的针脚禁用 (后端会拒绝同时使用)
+        if (alertSel) {
+          alertSel.innerHTML = "";
+          var off = document.createElement("option");
+          off.value = "";
+          off.textContent = "未启用";
+          alertSel.appendChild(off);
+          gpioPins.forEach(function (p) {
+            var o = document.createElement("option");
+            o.value = p;
+            var tag = "";
+            if (p === curScl) tag = " (PSCL)";
+            if (p === curSda) tag = " (PSDA)";
+            if (p === d.alert_pin) tag = " (告警)";
+            o.disabled = p === curScl || p === curSda;
+            o.textContent = p + tag;
+            alertSel.appendChild(o);
+          });
+          alertSel.value = (d.alert_pin && gpioPins.indexOf(d.alert_pin) >= 0) ? d.alert_pin : "";
+        }
+        // 保存后刷新: 写盘失败的告警须保留, 不被连接状态覆盖
+        if (preserveWarn) {
           gpioMsgShow(false, preserveWarn);
         } else if (d.configured === false) {
           gpioMsgShow(false, "尚未设置 GPIO 引脚：选择 PSCL/PSDA 后点“保存并应用”开始读取");
         } else {
           gpioMsgShow(d.readable === true, d.readable === true ? "当前接线可读（已读到电源数据）" : "未检测到电源：请检查 PSCL/PSDA 接线，或点「自动识别保存」重新识别");
-        }
-        // 首次打开未识别到信号：自动弹出连线图引导接线
-        if (!wiringAutoShown && d.readable !== true) {
-          wiringAutoShown = true;
-          wiringOpen();
         }
       })
       .catch(function () { gpioMsgShow(false, "无法读取 GPIO 配置"); });
@@ -413,20 +620,24 @@
     var scl = sclSel.value, sda = sdaSel.value;
     if (!scl || !sda) { gpioMsgShow(false, "请选择针脚"); return; }
     if (scl === sda) { gpioMsgShow(false, "PSCL 与 PSDA 不能是同一根针"); return; }
+    var alertPin = alertSel ? alertSel.value : "";
+    if (alertPin && (alertPin === scl || alertPin === sda)) {
+      gpioMsgShow(false, "告警针脚不能与 PSCL/PSDA 相同"); return;
+    }
     gpioMsgShow(true, "正在应用…");
     fetch("../api/crps/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scl_pin: scl, sda_pin: sda })
+      body: JSON.stringify({ scl_pin: scl, sda_pin: sda, alert_pin: alertPin })
     })
       .then(function (r) { return r.json(); })
       .then(function (d) {
         if (d && d.ok) {
-          // 手动保存成功即 reconfigure 成功: 针脚已被明确接管, 清理告警解除
-          gpioCleanupWarn = "";
           // msg !== "ok" 表示已应用但写盘失败 (重启后配置丢失), 刷新下拉后仍须保留该告警
           var saveWarn = (d.msg && d.msg !== "ok") ? d.msg : "";
-          gpioMsgShow(true, "已应用 PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin + (saveWarn ? "（" + saveWarn + "）" : "（已持久化）") + "，连接状态见上方");
+          gpioMsgShow(true, "已应用 PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin +
+            (alertPin ? " 告警针脚=" + alertPin : "") +
+            (saveWarn ? "（" + saveWarn + "）" : "（已持久化）") + "，连接状态见上方");
           loadGpioConfig(saveWarn);   // 刷新下拉动态标注
           setTimeout(poll, 300);   // 立即刷新一次状态
         } else {
@@ -445,91 +656,45 @@
     gpioMsgShow(true, "正在自动识别 Pin19-22…（约几秒，请稍候）");
     gpioDetect.disabled = true;
     fetch("../api/crps/detect", { method: "POST" })
-      .then(function (r) {
-        // HTTP 非 2xx 不得当作有效结果: 抛错走 catch, 清理告警保持原状
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      })
+      .then(function (r) { return r.json(); })
       .then(function (d) {
         gpioDetect.disabled = false;
-        if (d && d.ok === true && d.found === true) {
-          // 识别+应用成功: 服务端已接管针脚, 清理告警解除
-          gpioCleanupWarn = "";
+        if (d && d.found && d.ok) {
           // 后端已自动应用+保存: found/applied/saved 分离, 直接展示结果
           if (sclSel && d.scl_pin) sclSel.value = d.scl_pin;
           if (sdaSel && d.sda_pin) sdaSel.value = d.sda_pin;
           gpioMsgShow(!!d.saved, d.msg || ("已识别 PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin + "，已应用"));
           loadGpioConfig(d.saved ? "" : d.msg); // 写盘失败告警在刷新后保留
           setTimeout(poll, 300);
-        } else if (d && d.found === true) {
-          // 已找到接线但应用失败: 结果不确定, 不触碰清理告警 (保留)
+        } else if (d && d.found) {
           gpioMsgShow(false, (d && d.msg) || "已找到接线但应用失败，请重试。");
-        } else if (d && d.cleanup_failed === true) {
-          // 未命中且收尾清理失败: 针脚可能仍为输出。告警独立保存, 优先于普通
-          // 连接状态, 仅再次识别/保存成功或服务端明确确认清理完成后才清除。
-          gpioCleanupWarn = (d && d.msg) || "探测未命中, 且清理 GPIO 失败, 请重试";
-          gpioMsgShow(false, gpioCleanupWarn);
-        } else if (d && d.ok === false && d.found === false && d.cleanup_ok === true) {
-          // 服务端明确确认清理完成 (cleanup_ok:true) 才可解除告警
-          gpioCleanupWarn = "";
+        } else {
           // 保留固定引导文案, 末尾附带后端 msg 便于排查 (如 I2C 超时/总线忙等细节)
           gpioMsgShow(false, "检测信号失败，请重新接线保证正确连接信号线。" + ((d && d.msg) ? "（" + d.msg + "）" : ""));
-        } else {
-          // 响应契约不完整 (null / {} / 缺 found 与 cleanup_ok 确认字段): 结果未知,
-          // 不得据此认定清理完成, 清理告警保持原状并提示重试。
-          gpioMsgShow(false, gpioCleanupWarn || "识别结果未知，请重试");
         }
       })
       .catch(function (e) {
         gpioDetect.disabled = false;
-        // 网络/HTTP/解析失败同样属于未知结果: 保留清理告警, 不得静默解除
-        gpioMsgShow(false, gpioCleanupWarn || ("识别失败: " + e.message));
+        gpioMsgShow(false, "识别失败: " + e.message);
       });
   });
 
-  // ---- 查看连线方法(页面内模态弹窗: 可放大缩小, 右上角 X / 点遮罩关闭) ----
+  // ---- 查看连线方法(点击切换接线图弹层, 点弹层外关闭) ----
   var dlLog = $("dl-log");
-  var wiringMask = $("wiring-mask");
-  var wiringImg = $("wiring-img");
-  var wiringZoomLabel = $("wiring-zoom-label");
-  var wiringZoom = 1;
-  // 首次打开页面且未识别到信号时自动弹出连线图引导接线，每次进页面最多一次
-  var wiringAutoShown = false;
-  var WIRING_ZOOM_MIN = 0.25, WIRING_ZOOM_MAX = 4, WIRING_ZOOM_STEP = 0.25;
-  function wiringApplyZoom() {
-    if (wiringImg) wiringImg.style.width = Math.round(wiringZoom * 100) + "%";
-    if (wiringZoomLabel) wiringZoomLabel.textContent = Math.round(wiringZoom * 100) + "%";
-  }
-  function wiringOpen() {
-    wiringZoom = 1;
-    wiringApplyZoom();
-    if (wiringMask) wiringMask.classList.remove("hidden");
-  }
-  function wiringClose() {
-    if (wiringMask) wiringMask.classList.add("hidden");
-  }
-  if (dlLog && wiringMask) {
+  var wiringPop = $("wiring-pop");
+  if (dlLog && wiringPop) {
     dlLog.addEventListener("click", function (e) {
       e.stopPropagation();
-      wiringOpen();
+      var shown = wiringPop.classList.toggle("show");
+      wiringPop.style.transform = "";
+      // 桌面端向左展开, 若超出页面左边界则整体右移补足, 避免被裁切
+      if (shown && window.innerWidth > 640) {
+        var left = wiringPop.getBoundingClientRect().left;
+        if (left < 8) wiringPop.style.transform = "translateX(" + Math.round(8 - left) + "px)";
+      }
     });
-    wiringMask.addEventListener("click", function (e) {
-      if (e.target === wiringMask) wiringClose();
-    });
-    var wiringCloseBtn = $("wiring-close");
-    if (wiringCloseBtn) wiringCloseBtn.addEventListener("click", wiringClose);
-    var wiringZoomIn = $("wiring-zoom-in");
-    if (wiringZoomIn) wiringZoomIn.addEventListener("click", function () {
-      wiringZoom = Math.min(WIRING_ZOOM_MAX, wiringZoom + WIRING_ZOOM_STEP);
-      wiringApplyZoom();
-    });
-    var wiringZoomOut = $("wiring-zoom-out");
-    if (wiringZoomOut) wiringZoomOut.addEventListener("click", function () {
-      wiringZoom = Math.max(WIRING_ZOOM_MIN, wiringZoom - WIRING_ZOOM_STEP);
-      wiringApplyZoom();
-    });
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && !wiringMask.classList.contains("hidden")) wiringClose();
+    document.addEventListener("click", function (e) {
+      if (!wiringPop.contains(e.target)) wiringPop.classList.remove("show");
     });
   }
 
@@ -722,6 +887,11 @@
     }).observe(document.documentElement);
   }
   buildGrid();
+  // 首帧骨架: 上次是已配置状态则先按已配置渲染 (数值 -- 占位), status 返回后再校正。
+  // 避免飞牛 iframe 按矮的初始内容定高, 数据到达后内容暴增出现滚动条/截断再跳变。
+  try {
+    if (localStorage.getItem("crps-cfg") === "1") document.body.classList.add("cfg-ok");
+  } catch (e) { /* 忽略 */ }
   loadGpioConfig();
   poll();
   setInterval(function () { if (pageVisible) poll(); }, 3000);
