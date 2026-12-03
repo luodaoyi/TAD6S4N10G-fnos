@@ -216,11 +216,23 @@
     var sb = $("status-badges");
     if (sb) {
       if (data.status_raw) {
+        // 缺失读数显示"未知", 不能把未知判成"停转/偏高"; 只有有效读数参与状态判断
         var t1 = typeof data.temp1 === "number" ? data.temp1 : null;
         var t2 = typeof data.temp2 === "number" ? data.temp2 : null;
-        var tMax = Math.max(t1 || 0, t2 || 0);
-        var tempOk = tMax > 0 && tMax < 70;
-        var fanOk = typeof data.fan === "number" && data.fan > 0;
+        var temps = [];
+        if (t1 !== null) temps.push(t1);
+        if (t2 !== null) temps.push(t2);
+        var tempKnown = temps.length > 0;
+        var tMax = tempKnown ? Math.max.apply(null, temps) : 0;
+        var tempOk = tempKnown && tMax > 0 && tMax < 70;
+        var fanKnown = typeof data.fan === "number";
+        var fanOk = fanKnown && data.fan > 0;
+        // 输入徽章只看 STATUS_INPUT (bit4~7: 输入欠压/过压的告警与故障位), 不看整体 ok:
+        // 风扇/温度等无关故障不应把"输入"判成异常; 寄存器不可读时显示未知
+        var sr = data.status_regs || {};
+        var inputRaw = typeof sr.input === "string" ? sr.input : null;
+        var inputKnown = inputRaw !== null;
+        var inputBad = inputKnown && (parseInt(inputRaw, 16) & 0xF0) !== 0;
         // 输出就绪排在「输入」之后; 寄存器读不到时不显示该项
         var voutHtml = "";
         if (data.status_regs) {
@@ -230,10 +242,10 @@
         }
         // 整体电源状态已由横幅文案表达, 徽章只显示横幅没有的细分项
         sb.innerHTML =
-          '<span class="badge ' + (ok ? "ok" : "err") + '" title="输入电压 ' + fmt(data.vin, "%.1f") + ' V">输入' + (ok ? "正常" : "异常") + "</span>" +
+          '<span class="badge ' + (!inputKnown ? "" : inputBad ? "err" : "ok") + '" title="输入电压 ' + fmt(data.vin, "%.1f") + ' V">输入' + (inputKnown ? (inputBad ? "异常" : "正常") : "未知") + "</span>" +
           voutHtml +
-          '<span class="badge ' + (fanOk ? "ok" : "warn") + '" title="转速 ' + fmt(data.fan, "%.0f") + ' RPM">风扇' + (fanOk ? "正常" : "停转") + "</span>" +
-          '<span class="badge ' + (tempOk ? "ok" : "warn") + '" title="进风 ' + fmt(data.temp1, "%.1f") + '°C / 出风 ' + fmt(data.temp2, "%.1f") + '°C">温度' + (tempOk ? "正常" : "偏高") + "</span>";
+          '<span class="badge ' + (!fanKnown ? "" : fanOk ? "ok" : "warn") + '" title="' + (fanKnown ? "转速 " + fmt(data.fan, "%.0f") + " RPM" : "转速未知") + '">风扇' + (fanKnown ? (fanOk ? "正常" : "停转") : "未知") + "</span>" +
+          '<span class="badge ' + (!tempKnown ? "" : tempOk ? "ok" : "warn") + '" title="' + (tempKnown ? "进风 " + fmt(t1, "%.1f") + "°C / 出风 " + fmt(t2, "%.1f") + "°C" : "温度未知") + '">温度' + (tempKnown ? (tempOk ? "正常" : "偏高") : "未知") + "</span>";
       } else {
         sb.innerHTML = "";
       }
@@ -243,7 +255,7 @@
     // GPIO 提示跟随最新连接状态: 已配置但读不到电源数据(断电/拔线/总线异常)时同步红字,
     // 恢复后回到绿字——否则 loadGpioConfig 的旧快照会在断线后一直显示"当前接线可读"。
     // 未配置态由 loadGpioConfig 引导, 不在此覆盖; 写盘失败告警 (gpioSaveWarn) 优先保留。
-    if (!gpioSaveWarn && data.error !== "gpio-not-configured") {
+    if (!gpioSaveWarn && !gpioCleanupWarn && data.error !== "gpio-not-configured") {
       if (data.ok === true) {
         gpioMsgShow(true, "当前接线可读（已读到电源数据）");
       } else if (data.ok === false && data.status_raw) {
@@ -479,7 +491,10 @@
     }
     var evs = d.events || [];
     if (!evs.length) {
-      alertList.innerHTML = '<div class="alert-empty">暂无告警记录（电源一直工作正常）</div>';
+      // 空历史只代表"没有记录", 不能据此断言电源一直正常: 启动时告警线已为低
+      // 不会产生初始事件, 告警持续期间清零也会得到空列表 (coderabbit 评审项)。
+      alertList.innerHTML = '<div class="alert-empty">暂无告警记录' +
+        (d.active ? "（当前仍检测到告警信号）" : "") + "</div>";
       return;
     }
     var html = "";
@@ -551,6 +566,9 @@
   var gpioMsg = $("gpio-msg");
   var gpioPins = [];
   var gpioSaveWarn = false; // 写盘失败告警存活标志: 置位期间 render 的轮询状态刷新不得覆盖告警
+  // 探测收尾清理失败告警: 扫描针脚释放失败时保留, 不因后续状态轮询读到数据就被
+  // "当前接线可读"覆盖 —— 读到数据不能证明扫描时驱动过的针脚都已释放。
+  var gpioCleanupWarn = "";
 
   // gpioMsgShow 显示 GPIO 配置区的提示消息 (ok/err 样式)
   function gpioMsgShow(ok, text) {
@@ -635,6 +653,7 @@
         if (d && d.ok) {
           // msg !== "ok" 表示已应用但写盘失败 (重启后配置丢失), 刷新下拉后仍须保留该告警
           var saveWarn = (d.msg && d.msg !== "ok") ? d.msg : "";
+          gpioCleanupWarn = ""; // 配置保存成功: 针脚状态已确认, 清除探测清理失败告警
           gpioMsgShow(true, "已应用 PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin +
             (alertPin ? " 告警针脚=" + alertPin : "") +
             (saveWarn ? "（" + saveWarn + "）" : "（已持久化）") + "，连接状态见上方");
@@ -661,6 +680,7 @@
         gpioDetect.disabled = false;
         if (d && d.found && d.ok) {
           // 后端已自动应用+保存: found/applied/saved 分离, 直接展示结果
+          gpioCleanupWarn = ""; // 应用成功: 针脚已在预期状态
           if (sclSel && d.scl_pin) sclSel.value = d.scl_pin;
           if (sdaSel && d.sda_pin) sdaSel.value = d.sda_pin;
           gpioMsgShow(!!d.saved, d.msg || ("已识别 PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin + "，已应用"));
@@ -669,6 +689,12 @@
         } else if (d && d.found) {
           gpioMsgShow(false, (d && d.msg) || "已找到接线但应用失败，请重试。");
         } else {
+          // 收尾清理失败: 针脚可能仍为输出, 必须持续提示, 不能被后续状态轮询覆盖
+          if (d && d.cleanup_failed) {
+            gpioCleanupWarn = d.msg || "探测未命中且清理 GPIO 失败，请重试";
+            gpioMsgShow(false, gpioCleanupWarn);
+            return;
+          }
           // 保留固定引导文案, 末尾附带后端 msg 便于排查 (如 I2C 超时/总线忙等细节)
           gpioMsgShow(false, "检测信号失败，请重新接线保证正确连接信号线。" + ((d && d.msg) ? "（" + d.msg + "）" : ""));
         }

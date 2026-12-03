@@ -91,28 +91,28 @@ var LogPath = "/tmp/psu-monitor.log"
 // 用于回答"为什么压测时丢帧、空载时不丢": 直接测量单步延迟 (期望 100μs) 的实际
 // 最大值与事务耗时。若失败事务伴随毫秒级 gap, 即可坐实是被抢占导致 SMBus 超时。
 type BBStats struct {
-	TxTotal     int64 `json:"tx_total"`     // readWord/readByte 事务总数
-	TxFail      int64 `json:"tx_fail"`      // 返回 nil 的事务数
-	GarbageWord int64 `json:"garbage_word"` // 被 statusWordGarbage 判为垃圾的状态字次数
-	GarbageValue int64 `json:"garbage_value"` // 被 impossibleValue 判为物理不可能值并丢弃的遥测次数
-	MaxGapUs    int64 `json:"max_gap_us"`   // 全局单步最大实际延迟
-	MaxTxUs     int64 `json:"max_tx_us"`    // 全局单次事务最大耗时
-	FailGapUs   int64 `json:"fail_gap_us"`  // 最近一次失败事务的单步最大延迟
-	FailTxUs    int64 `json:"fail_tx_us"`   // 最近一次失败事务总耗时
-	FailCmd     int64 `json:"fail_cmd"`     // 最近一次失败的 PMBus 命令码
+	TxTotal      int64 `json:"tx_total"`       // readWord/readByte 事务总数
+	TxFail       int64 `json:"tx_fail"`        // 返回 nil 的事务数
+	GarbageWord  int64 `json:"garbage_word"`   // 被 statusWordGarbage 判为垃圾的状态字次数
+	GarbageValue int64 `json:"garbage_value"`  // 被 impossibleValue 判为物理不可能值并丢弃的遥测次数
+	MaxGapUs     int64 `json:"max_gap_us"`     // 全局单步最大实际延迟
+	MaxTxUs      int64 `json:"max_tx_us"`      // 全局单次事务最大耗时
+	FailGapUs    int64 `json:"fail_gap_us"`    // 最近一次失败事务的单步最大延迟
+	FailTxUs     int64 `json:"fail_tx_us"`     // 最近一次失败事务总耗时
+	FailCmd      int64 `json:"fail_cmd"`       // 最近一次失败的 PMBus 命令码
 	GarbageGapUs int64 `json:"garbage_gap_us"` // 最近一次垃圾状态字所在事务的单步最大延迟
-	Over1ms     int64 `json:"over_1ms"`     // 单步延迟 >1ms 次数
-	Over5ms     int64 `json:"over_5ms"`     // 单步延迟 >5ms 次数
-	Over25ms    int64 `json:"over_25ms"`    // 单步延迟 >25ms 次数 (SMBus 典型超时下限)
+	Over1ms      int64 `json:"over_1ms"`       // 单步延迟 >1ms 次数
+	Over5ms      int64 `json:"over_5ms"`       // 单步延迟 >5ms 次数
+	Over25ms     int64 `json:"over_25ms"`      // 单步延迟 >25ms 次数 (SMBus 典型超时下限)
 }
 
 var bb struct {
-	txTotal, txFail, garbageWord       atomic.Int64
-	garbageValue                       atomic.Int64
-	maxGapNs, maxTxNs                  atomic.Int64
-	failGapNs, failTxNs, failCmd       atomic.Int64
-	over1ms, over5ms, over25ms         atomic.Int64
-	lastTxGapNs, lastGarbageGapNs      atomic.Int64
+	txTotal, txFail, garbageWord  atomic.Int64
+	garbageValue                  atomic.Int64
+	maxGapNs, maxTxNs             atomic.Int64
+	failGapNs, failTxNs, failCmd  atomic.Int64
+	over1ms, over5ms, over25ms    atomic.Int64
+	lastTxGapNs, lastGarbageGapNs atomic.Int64
 }
 
 func maxAtomic(a *atomic.Int64, v int64) {
@@ -129,18 +129,26 @@ func BitbangStats() BBStats {
 	return BBStats{
 		TxTotal: bb.txTotal.Load(), TxFail: bb.txFail.Load(),
 		GarbageWord: bb.garbageWord.Load(), GarbageValue: bb.garbageValue.Load(),
-		MaxGapUs:    bb.maxGapNs.Load() / 1000, MaxTxUs: bb.maxTxNs.Load() / 1000,
+		MaxGapUs: bb.maxGapNs.Load() / 1000, MaxTxUs: bb.maxTxNs.Load() / 1000,
 		FailGapUs: bb.failGapNs.Load() / 1000, FailTxUs: bb.failTxNs.Load() / 1000,
-		FailCmd: bb.failCmd.Load(),
+		FailCmd:      bb.failCmd.Load(),
 		GarbageGapUs: bb.lastGarbageGapNs.Load() / 1000,
-		Over1ms: bb.over1ms.Load(), Over5ms: bb.over5ms.Load(), Over25ms: bb.over25ms.Load(),
+		Over1ms:      bb.over1ms.Load(), Over5ms: bb.over5ms.Load(), Over25ms: bb.over25ms.Load(),
 	}
 }
 
-// NoteGarbageWord 记录一次垃圾状态字 (由 http 层在 statusWordGarbage 命中时调用)
+// NoteGarbageWord 记录一次垃圾状态字 (由 http 层在 statusWordGarbage 命中时调用)。
+// 注意: 这里读的是全局最近一次事务的 gap, 若并发事务已完成会被串味;
+// 调用方能拿到本事务 gap 时应改用 NoteGarbageWordGap。
 func NoteGarbageWord() {
+	NoteGarbageWordGap(bb.lastTxGapNs.Load())
+}
+
+// NoteGarbageWordGap 记录一次垃圾状态字及其所在事务的单步最大间隔。
+// gap 由 readWordGap 在事务锁内捕获, 不会被其它并发事务覆盖 (asura 评审项)。
+func NoteGarbageWordGap(gapNs int64) {
 	bb.garbageWord.Add(1)
-	bb.lastGarbageGapNs.Store(bb.lastTxGapNs.Load())
+	bb.lastGarbageGapNs.Store(gapNs)
 }
 
 // NoteGarbageValue 记录一次物理不可能遥测值被丢弃 (由 http 层在 sanitizeValue 命中时调用)
@@ -148,15 +156,32 @@ func NoteGarbageValue() {
 	bb.garbageValue.Add(1)
 }
 
+// noteStep 记录一次 GPIO 步骤边界, 把与上一步之间的实际间隔计入事务单步最大延迟。
+// 旧实现只统计 spin 内部 busySleep 的耗时, 漏掉了"scl(1) 返回后、spin 开始前"这类
+// 调度暂停 —— 那段时间同样拉长时钟高电平, 但不会进入 fail_gap_us。现在每个步骤
+// 开始时先结算与上一步的间隔, 覆盖 GPIO 读写与步骤间暂停; beginTx 会重置边界,
+// 因此不含事务开始前等总线锁的时间 (coderabbit/asura 评审项)。
+func (b *Bus) noteStep() {
+	now := time.Now()
+	if !b.txLastStep.IsZero() {
+		if ns := now.Sub(b.txLastStep).Nanoseconds(); ns > b.txMaxGapNs {
+			b.txMaxGapNs = ns
+		}
+	}
+	b.txLastStep = now
+}
+
 // spin 在 busySleep 基础上测量实际耗时: 期望 Delay(100μs), 实测若被内核/Go 调度
 // 抢占会显著偏大。记录当前事务最大值与全局分布, 不改变时序行为。
 func (b *Bus) spin(d time.Duration) {
+	b.noteStep() // 先计入上一步与本步之间的调度暂停
 	start := time.Now()
 	busySleep(d)
 	ns := time.Since(start).Nanoseconds()
 	if ns > b.txMaxGapNs {
 		b.txMaxGapNs = ns
 	}
+	b.txLastStep = time.Now()
 	maxAtomic(&bb.maxGapNs, ns)
 	switch {
 	case ns > 25_000_000:
@@ -171,6 +196,7 @@ func (b *Bus) spin(d time.Duration) {
 // beginTx / endTx 统计单次 PMBus 事务的耗时与结果
 func (b *Bus) beginTx() time.Time {
 	b.txMaxGapNs = 0
+	b.txLastStep = time.Now() // 事务起点作为首个步骤的边界, 不计事务前等锁时间
 	return time.Now()
 }
 
@@ -281,7 +307,8 @@ type Bus struct {
 	fanMode    string
 	lastOK     bool // readable() TTL 缓存
 	lastTs     int64
-	txMaxGapNs int64 // 当前事务内单步延迟的最大值 (mu 保护), 用于定位高负载丢帧根因
+	txMaxGapNs int64     // 当前事务内单步延迟的最大值 (mu 保护), 用于定位高负载丢帧根因
+	txLastStep time.Time // 当前事务上一步骤的完成时刻 (mu 保护), 用于结算步骤间间隔
 	// 切回自动的延迟 RPM 诊断合并状态 (mu 保护): pending 非 nil 表示已有延迟任务
 	// 在跑, 重复请求只更新 pendingBaseline, 不另起 goroutine。
 	autoFanDiag struct {
@@ -766,6 +793,7 @@ func (b *Bus) takeIOErr() error {
 // scl 写 SCL 电平 (v!=0 为高, 0 为低)。数据口读失败时中止: 读-改-写回会把
 // 不可信字节写回数据口, 破坏同组其他 GPIO 的电平
 func (b *Bus) scl(v int) {
+	b.noteStep()
 	PortIOLocker.Lock()
 	cur, err := b.pio.inb(b.sclCfg.Port)
 	if err != nil {
@@ -784,6 +812,7 @@ func (b *Bus) scl(v int) {
 
 // sdaWrite 写 SDA 电平 (自动确保 SDA 为输出方向); 方向或数据口读/写失败记入 ioErr
 func (b *Bus) sdaWrite(v int) {
+	b.noteStep()
 	if err := b.ensureSdaOut(); err != nil {
 		b.setIOErr(err)
 		return
@@ -807,6 +836,7 @@ func (b *Bus) sdaWrite(v int) {
 // sdaRead 读 SDA 电平 (自动确保 SDA 为输入方向); 方向或数据口读失败记入 ioErr
 // 并按高电平返回 (失败读到的电平不可信, 按释放态处理)
 func (b *Bus) sdaRead() int {
+	b.noteStep()
 	if err := b.ensureSdaIn(); err != nil {
 		b.setIOErr(err)
 		return 1
@@ -822,7 +852,7 @@ func (b *Bus) sdaRead() int {
 }
 
 // sdaRelease 释放 SDA (切为输入, 由外部上拉拉高)
-func (b *Bus) sdaRelease() { b.setIOErr(b.ensureSdaIn()) }
+func (b *Bus) sdaRelease() { b.noteStep(); b.setIOErr(b.ensureSdaIn()) }
 
 // ---- I2C 时序 (调用方须持 mu) ----
 
@@ -942,40 +972,51 @@ func setReadByteOverride(fn func(b *Bus, cmd byte) *uint8) {
 }
 
 // readWord 读一个 word (从设备先发低字节), 返回 nil 表示失败 (含端口写失败)
-func (b *Bus) readWord(cmd byte) (ret *uint16) {
+func (b *Bus) readWord(cmd byte) *uint16 {
+	v, _ := b.readWordGap(cmd)
+	return v
+}
+
+// readWordGap 与 readWord 相同, 额外返回本次事务的单步最大间隔 (纳秒)。
+// gap 在事务锁内取值并随返回值带出, 调用方 (垃圾状态字诊断) 不会拿到其它并发
+// 事务的 gap (asura 评审项)。
+func (b *Bus) readWordGap(cmd byte) (ret *uint16, gapNs int64) {
 	if fn := readWordOverride.Load(); fn != nil {
-		return (*fn)(b, cmd)
+		return (*fn)(b, cmd), 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	start := b.beginTx()
-	defer func() { b.endTx(cmd, start, ret != nil) }()
+	defer func() {
+		b.endTx(cmd, start, ret != nil)
+		gapNs = b.txMaxGapNs
+	}()
 	b.ioErr = nil
 	b.i2cStart()
 	if !b.i2cWriteByte(b.addr << 1) {
 		b.i2cStop()
 		b.takeIOErr()
-		return nil
+		return nil, 0
 	}
 	if !b.i2cWriteByte(cmd) {
 		b.i2cStop()
 		b.takeIOErr()
-		return nil
+		return nil, 0
 	}
 	b.i2cStart()
 	if !b.i2cWriteByte((b.addr << 1) | 1) {
 		b.i2cStop()
 		b.takeIOErr()
-		return nil
+		return nil, 0
 	}
 	lsb := b.i2cReadByte(true)
 	msb := b.i2cReadByte(false)
 	b.i2cStop()
 	if b.takeIOErr() != nil {
-		return nil
+		return nil, 0
 	}
 	v := uint16(msb<<8 | lsb)
-	return &v
+	return &v, 0
 }
 
 // readByte 读一个字节寄存器 (STATUS_VOUT 等为 1 字节), 返回 nil 表示失败

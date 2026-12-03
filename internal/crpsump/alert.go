@@ -40,12 +40,17 @@ type AlertMonitor struct {
 
 	mu      sync.Mutex
 	pin     string
+	gen     uint64 // 针脚切换代次: SetPin 每次切换递增, sample 用它丢弃旧针脚的样本
 	active  bool
 	seen    bool
 	raw     int // 最近一次采样电平
 	stable  int // 已确认的稳定电平
 	pending int // 连续与 raw 相同的采样次数
 	events  []AlertEvent
+
+	// fileMu 串行化落盘 (persist 与 Reset 共用), 防止 persist 已序列化的旧快照
+	// 在 Reset 写入空历史后覆盖磁盘, 导致清空结果重启后复活 (coderabbit/asura 评审项)。
+	fileMu sync.Mutex
 }
 
 var alertMon *AlertMonitor
@@ -82,7 +87,7 @@ func (m *AlertMonitor) loop() {
 // sample 读一次电平并处理去抖与边沿
 func (m *AlertMonitor) sample() {
 	m.mu.Lock()
-	pin := m.pin
+	pin, gen := m.pin, m.gen
 	m.mu.Unlock()
 	if pin == "" {
 		return
@@ -92,6 +97,12 @@ func (m *AlertMonitor) sample() {
 		return
 	}
 	m.mu.Lock()
+	// 读电平期间 SetPin 切换了针脚: 旧针脚样本不能作为新针脚的基线
+	// (用代次而不仅是针脚名, 才能识别 A→B→A 的快速切换)。
+	if m.pin != pin || m.gen != gen {
+		m.mu.Unlock()
+		return
+	}
 	if !m.seen { // 首帧只建立基线, 不把启动时已存在的告警当作新事件
 		m.seen, m.raw, m.stable, m.pending = true, lvl, lvl, 1
 		m.active = lvl == alertAssertLevel
@@ -119,11 +130,23 @@ func (m *AlertMonitor) recordEdge(lvl int) {
 	ev := AlertEvent{Ts: time.Now().Unix(), Type: "clear"}
 	if lvl == alertAssertLevel {
 		ev.Type = "assert"
-		if sw := m.bus.readWord(Cmd["STATUS_WORD"]); sw != nil {
+		// 与状态轮询共用同一套垃圾状态字校验: FF00/FF0F/1F00 这类丢帧值重读一次,
+		// 仍无效时只记"状态字不可用", 不把垃圾帧当故障原因写进历史 (coderabbit/asura 评审项)。
+		sw, gap := m.bus.readWordGap(Cmd["STATUS_WORD"])
+		if sw != nil && statusWordGarbage(*sw) {
+			NoteGarbageWordGap(gap)
+			sw2, _ := m.bus.readWordGap(Cmd["STATUS_WORD"])
+			if sw2 != nil && !statusWordGarbage(*sw2) {
+				sw = sw2
+			} else {
+				sw = nil
+			}
+		}
+		if sw != nil {
 			ev.StatusRaw = fmt.Sprintf("%04X", *sw)
 			ev.Reasons = decodeStatusWord(*sw)
 		} else {
-			ev.Reasons = []string{"状态字读取失败"}
+			ev.Reasons = []string{"状态字不可用"}
 		}
 		// 告警瞬间立即重读全部参数: 页面不必等 3s 后台周期才变红
 		refreshStatusSnapshot(m.bus)
@@ -145,6 +168,7 @@ func (m *AlertMonitor) SetPin(name string) (bool, string) {
 	}
 	m.mu.Lock()
 	m.pin = name
+	m.gen++ // 代次递增: 丢弃切换前读到的旧针脚样本
 	m.seen = false
 	m.active = false
 	m.mu.Unlock()
@@ -194,6 +218,9 @@ func (m *AlertMonitor) Brief() map[string]any {
 
 // Reset 清空事件历史并落盘
 func (m *AlertMonitor) Reset() error {
+	// 与 persist 共用文件锁: 清空期间不能有在途的旧快照写盘把记录写回来
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 	m.mu.Lock()
 	m.events = nil
 	m.mu.Unlock()
@@ -212,6 +239,10 @@ func (m *AlertMonitor) persist() {
 	if m.path == "" {
 		return
 	}
+	// 串行化序列化+写盘: 先拿文件锁再取当前事件快照, 保证每个写者保存的都是最新状态,
+	// 且 Reset 之后不会再有旧快照覆盖空历史。
+	m.fileMu.Lock()
+	defer m.fileMu.Unlock()
 	m.mu.Lock()
 	data, err := json.MarshalIndent(map[string]any{"events": m.events}, "", "  ")
 	m.mu.Unlock()

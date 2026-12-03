@@ -35,6 +35,15 @@ var (
 	statusMu   sync.Mutex
 	statusSnap map[string]any
 	statusTs   time.Time
+	// refreshMu 串行化整轮刷新 (读取→合并→发布→复位决策)。
+	// 定时刷新与告警触发的刷新若交错, 较旧的一轮可能在新一轮发布后覆盖它,
+	// 把新故障回退成旧状态 (asura 评审项)。
+	refreshMu sync.Mutex
+	// bootStatus* 启动期快照未就绪时的回退结果缓存: 每个刷新周期最多做一次实时读,
+	// 避免电源未接时每个 HTTP 轮询都触发一整轮 bitbang (asura 评审项)。
+	bootStatusMu   sync.Mutex
+	bootStatusSnap map[string]any
+	bootStatusTs   time.Time
 	// fanSnapRefresh: 风扇设置后的延后快照刷新进行中标记 (防连点堆积 goroutine)
 	fanSnapRefresh atomic.Bool
 	// statusFailCount: 连续刷新失败计数, 达 busResetAfterFails 后自动复位 PMBus 从机
@@ -93,6 +102,8 @@ func resetFieldFresh() {
 // 注意: busReset 本身也依赖 time.Sleep 做时序, 高 CPU 负载下也会失败 ——
 // 失败时不清零计数, 下一轮刷新还会累计到阈值再 try, 直到真的复位成功为止。
 func refreshStatusSnapshot(bus *Bus) {
+	refreshMu.Lock()
+	defer refreshMu.Unlock()
 	snap := readAll(bus)
 	// 核心遥测 (VIN/VOUT/IOUT) 一个都读不到 → 视为整轮失败 (总线无响应), 保留旧快照
 	// 并累计失败计数触发自动复位; 只有个别字段读失败时合并上一份快照补齐 (见 mergeSnapshot)。
@@ -158,12 +169,21 @@ func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
 		return cur
 	}
 	for k, v := range cur {
-		if v == nil {
-			if pv, ok := prev[k]; ok && pv != nil && fieldIsFresh(k, now) {
+		if v == nil && !derivedSnapshotKeys[k] {
+			// vout_measured 与展示用 vout 共用同一份实测新鲜度 (READ_VOUT 的时间戳)
+			freshKey := k
+			if k == "vout_measured" {
+				freshKey = "vout"
+			}
+			if pv, ok := prev[k]; ok && pv != nil && fieldIsFresh(freshKey, now) {
 				cur[k] = pv
 			}
 		}
 	}
+	// 派生字段 (效率/功率因数/推算电压电流) 不单独回填旧值, 必须用合并后的基础遥测
+	// 重新计算 —— 否则会出现 pin=200W 而 pout/efficiency 仍是上一轮 80W 的自相矛盾快照,
+	// 与公开的效率公式不一致 (coderabbit 评审项)。输入不完整时置空。
+	recomputeDerived(cur)
 	if cr, ok := cur["status_regs"].(map[string]any); ok {
 		if pr, ok2 := prev["status_regs"].(map[string]any); ok2 {
 			// 本轮读失败的寄存器 (原始字节为 nil, 补齐前判断)。
@@ -192,10 +212,50 @@ func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
 	return cur
 }
 
+// derivedSnapshotKeys 是由基础遥测算出的派生字段, 不参与旧值回填。
+var derivedSnapshotKeys = map[string]bool{
+	"efficiency": true, "vout_calc": true, "iin_calc": true, "pf": true,
+}
+
+// recomputeDerived 用当前 (已合并的) 基础遥测重算派生字段; 所需输入缺失时置空。
+// 与 readAll 中的公式保持一致, 保证快照内部自洽。
+func recomputeDerived(s map[string]any) {
+	num := func(k string) (float64, bool) {
+		v, ok := s[k].(float64)
+		return v, ok
+	}
+	pin, hasPin := num("pin")
+	pout, hasPout := num("pout")
+	iout, hasIout := num("iout")
+	vin, hasVin := num("vin")
+	iin, hasIin := num("iin")
+	if hasPin && hasPout && pin > 0 {
+		s["efficiency"] = round1(pout / pin * 100)
+	} else {
+		s["efficiency"] = nil
+	}
+	if hasPout && hasIout && iout > 0 {
+		s["vout_calc"] = round2(pout / iout)
+	} else {
+		s["vout_calc"] = nil
+	}
+	if hasPin && hasVin && vin > 0 {
+		s["iin_calc"] = round2(pin / vin)
+	} else {
+		s["iin_calc"] = nil
+	}
+	if hasPin && hasVin && hasIin && vin > 0 && iin > 0 {
+		s["pf"] = round3(pin / (vin * iin))
+	} else {
+		s["pf"] = nil
+	}
+}
+
 // staleFieldList 列出需要前端显式标注的非正常字段:
-// 1) 曾成功读到、但本轮缺失或已过期的字段 ("过期");
-// 2) 关键状态寄存器首次缺失 (从未读到) —— 这类字段没有时间戳, 若只遍历时间戳就会漏标,
-//    导致 ok=false 时 stale_fields 仍为空 (luodaoyi 评审项)。
+//  1. 曾成功读到、但本轮缺失或已过期的字段 ("过期");
+//  2. 关键状态寄存器首次缺失 (从未读到) —— 这类字段没有时间戳, 若只遍历时间戳就会漏标,
+//     导致 ok=false 时 stale_fields 仍为空 (luodaoyi 评审项)。
+//
 // 两类用 unknownFieldList 区分: 命中 unknown_fields 的属"未知(从未读到)", 其余属"过期"。
 func staleFieldList(snap map[string]any, now time.Time) []string {
 	fieldFresh.Lock()
@@ -283,7 +343,14 @@ func snapshotOK(s map[string]any, now time.Time) bool {
 	if !fieldIsFresh("vout", now) {
 		return false
 	}
-	if v, ok := s["vout"].(float64); !ok || v <= 1 {
+	// 健康判定只认本轮实测的 READ_VOUT (vout_measured); "vout" 在实测失败时会用
+	// POUT/IOUT 推算值兜底展示, 若拿它判健康, 实测 0V 后读失败、推算 12V 会把 ok
+	// 从 false 翻回 true (asura 评审项)。旧快照/测试无该字段时回退到 vout。
+	voutVal := s["vout"]
+	if mv, present := s["vout_measured"]; present {
+		voutVal = mv
+	}
+	if v, ok := voutVal.(float64); !ok || v <= 1 {
 		return false
 	}
 	// 详细状态寄存器必须全部可读: 任一关键寄存器缺失就无法确认无故障, 不能判正常。
@@ -325,33 +392,54 @@ func StartStatusRefresher(bus *Bus, ctx context.Context) {
 	}()
 }
 
+// statusWithStaleness 复制一份快照并附加 stale 标记 (原快照由刷新协程写, 不能直接改)。
+func statusWithStaleness(snap map[string]any, age time.Duration) map[string]any {
+	stale := age > StatusSnapshotStaleAge
+	out := make(map[string]any, len(snap)+2)
+	for k, v := range snap {
+		out[k] = v
+	}
+	out["stale"] = stale
+	if stale {
+		out["stale_age"] = age.Round(time.Second).String()
+	}
+	return out
+}
+
 // cachedStatus 永远返回状态快照, 不回退实时读。
 //
 // 为什么不回退 readAll:
-//   refresh goroutine 持 bus.mu 做 bitbang 时 (正常约 50-150ms, busReset 期间 50ms+50ms),
-//   任何 HTTP handler 的 readAll 都会被阻塞在 bus.mu 上, 高负载下可能被拖到数百毫秒甚至
-//   超过客户端 fetch timeout → 前端显示 "断链/获取不到"。
-//   快照由 refresh goroutine 每 3 秒稳定刷新, 永远不会过期 (最多旧 3 秒, 用户无感)。
-//   只有刚启动快照还没刷出来时才安全回退一次 —— 此时 refresh goroutine 也刚开始, 不太
-//   可能与 HTTP handler 竞争 bus.mu。
+//
+//	refresh goroutine 持 bus.mu 做 bitbang 时 (正常约 50-150ms, busReset 期间 50ms+50ms),
+//	任何 HTTP handler 的 readAll 都会被阻塞在 bus.mu 上, 高负载下可能被拖到数百毫秒甚至
+//	超过客户端 fetch timeout → 前端显示 "断链/获取不到"。
+//	快照由 refresh goroutine 每 3 秒稳定刷新, 永远不会过期 (最多旧 3 秒, 用户无感)。
+//	只有刚启动快照还没刷出来时才安全回退一次 —— 此时 refresh goroutine 也刚开始, 不太
+//	可能与 HTTP handler 竞争 bus.mu。
 func cachedStatus(bus *Bus) map[string]any {
 	statusMu.Lock()
 	snap, age := statusSnap, time.Since(statusTs)
 	statusMu.Unlock()
 	if snap != nil {
-		// 浅拷贝 + stale 标记 —— 原快照是 refresh goroutine 写的 map, 直接改会竞态
-		stale := age > StatusSnapshotStaleAge
-		out := make(map[string]any, len(snap)+2)
-		for k, v := range snap {
-			out[k] = v
-		}
-		out["stale"] = stale
-		if stale {
-			out["stale_age"] = age.Round(time.Second).String()
-		}
-		return out
+		return statusWithStaleness(snap, age)
 	}
-	// 启动期: 快照未就绪 → 安全回退一次 (此时 refresh 也刚开始, 竞争概率极低)。
+	// 启动期: 快照未就绪 → 回退实时读, 但每个刷新周期最多一次。
+	// 旧实现每次 HTTP 轮询都做一整轮 bitbang: 电源未接时后台刷新永远发布不了快照,
+	// 页面每秒轮询都会叠加一次全量读, 持续压总线 (asura 评审项)。
+	refreshMu.Lock()
+	defer refreshMu.Unlock()
+	// 等锁期间后台刷新可能已发布快照, 重新检查, 避免多读一轮。
+	statusMu.Lock()
+	snap, age = statusSnap, time.Since(statusTs)
+	statusMu.Unlock()
+	if snap != nil {
+		return statusWithStaleness(snap, age)
+	}
+	bootStatusMu.Lock()
+	defer bootStatusMu.Unlock()
+	if bootStatusSnap != nil && time.Since(bootStatusTs) < StatusRefreshInterval {
+		return statusWithStaleness(bootStatusSnap, time.Since(bootStatusTs))
+	}
 	// 与后台刷新路径保持一致: ok 用新鲜度感知的 snapshotOK, 并补 stale_fields。
 	snap = readAll(bus)
 	if snap != nil {
@@ -361,7 +449,11 @@ func cachedStatus(bus *Bus) map[string]any {
 		snap["unknown_fields"] = unknownFieldList(snap)
 		snap["stale"] = false
 	}
-	return snap
+	bootStatusSnap, bootStatusTs = snap, time.Now()
+	if snap == nil {
+		return nil
+	}
+	return statusWithStaleness(snap, 0)
 }
 
 // ---------------- 参数读取 ----------------
@@ -491,12 +583,12 @@ func readAll(b *Bus) map[string]any {
 	if !b.isOK() {
 		return emptyStatus("no-gpio")
 	}
-	sw := b.readWord(Cmd["STATUS_WORD"])
+	sw, swGap := b.readWordGap(Cmd["STATUS_WORD"])
 	// 状态字可信度校验: 总线丢帧时从机会中途掉线、SDA 被上拉拉高, 读到 0xFF00/0xFF0F
 	// 这类"高字节全 1"或摘要位整组置 1 的垃圾值。真实电源不可能在输出正常时同时报出
 	// 所有故障类别, 所以判为无效并重读一次; 仍无效就丢弃, 不作为故障依据。
 	if sw != nil && statusWordGarbage(*sw) {
-		NoteGarbageWord()
+		NoteGarbageWordGap(swGap) // 用本事务自己的 gap, 不被并发事务串味
 		if sw2 := b.readWord(Cmd["STATUS_WORD"]); sw2 != nil && !statusWordGarbage(*sw2) {
 			sw = sw2
 		} else {
@@ -526,14 +618,25 @@ func readAll(b *Bus) map[string]any {
 	}
 	statusRegs := decodeStatusRegs(rawRegs, sw, vout)
 	// 一致性校验: STATUS_WORD 的摘要位 (bit15~8) 是芯片根据详细寄存器自动生成的。
-	// 状态字全零却读到故障/告警位 = 详细寄存器这次也读到了丢帧垃圾, 丢弃这些位,
-	// 否则会出现"风扇 2784 RPM 却报风扇故障"这类误告警。
+	// 状态字全零却读到故障/告警位, 可能是两次独立事务之间新锁存的真实故障, 也可能是
+	// 详细寄存器读到丢帧垃圾。必须重读状态字确认: 只有重读后仍为零才丢弃这些位;
+	// 重读到非零则保留 (并采用新状态字); 重读失败/垃圾时不静默清除, 保留本轮故障
+	// (coderabbit/asura 评审项)。
 	if sw != nil && *sw == 0 {
-		if f, _ := statusRegs["fault"].([]string); len(f) > 0 {
-			statusRegs["fault"] = []string{}
-		}
-		if w, _ := statusRegs["warn"].([]string); len(w) > 0 {
-			statusRegs["warn"] = []string{}
+		f, _ := statusRegs["fault"].([]string)
+		w, _ := statusRegs["warn"].([]string)
+		if len(f) > 0 || len(w) > 0 {
+			if sw2 := b.readWord(Cmd["STATUS_WORD"]); sw2 != nil && !statusWordGarbage(*sw2) {
+				if *sw2 == 0 {
+					statusRegs["fault"] = []string{}
+					statusRegs["warn"] = []string{}
+				} else {
+					sw = sw2
+					statusRaw = fmt.Sprintf("%04X", *sw)
+					markFieldFresh("status_raw")
+					statusRegs = decodeStatusRegs(rawRegs, sw, vout)
+				}
+			}
 		}
 	}
 	iout := sanitizeValue("iout", linear11Ptr(b.readWord(Cmd["READ_IOUT"])), func() *float64 {
@@ -623,7 +726,10 @@ func readAll(b *Bus) map[string]any {
 	return attachAlert(map[string]any{
 		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,
-		"iout": fval(iout), "iin": fval(iin), "iin_calc": iinCalc,
+		// vout_measured 只放本轮实测 READ_VOUT (nil=读失败), 供 snapshotOK 判健康;
+		// vout 允许用推算值兜底展示, 二者不能混用 (asura 评审项)。
+		"vout_measured": fval(vout),
+		"iout":          fval(iout), "iin": fval(iin), "iin_calc": iinCalc,
 		"pin": fval(pin), "pout": fval(pout),
 		"efficiency": eff, "pf": pf,
 		"temp1": fval(t1), "temp2": fval(t2), "fan": fval(fan), "fan_duty": fanDuty,
@@ -933,20 +1039,71 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		if v, ok := body["alert_pin"].(string); ok {
 			alertPtr = &v
 		}
-		ok, msg := s.Bus.reconfigure(sclPtr, sdaPtr)
-		if ok && alertPtr != nil {
-			// 告警针脚与 SCL/SDA 冲突或方向写失败必须如实报失败, 不得静默忽略
-			var aok bool
-			var amsg string
+		// 先按"请求的最终 SCL/SDA/告警"三针脚组合校验冲突, 再协调释放旧告警针脚并切换。
+		// 否则 SCL 改用旧告警针脚 + 同时停用告警 这类最终无冲突的请求, 会被旧告警针脚
+		// 提前拒绝, 或在校验失败前就改动了一半配置 (coderabbit 评审项)。
+		curScl, curSda := s.Bus.pinNames()
+		ns, nd := curScl, curSda
+		if sclPtr != nil {
+			ns = *sclPtr
+		}
+		if sdaPtr != nil {
+			nd = *sdaPtr
+		}
+		na := s.Bus.alertPinName()
+		if alertPtr != nil {
+			na = *alertPtr
+		}
+		badPin := func(name string) bool { _, ok := GPPins[name]; return !ok }
+		switch {
+		case badPin(ns) || badPin(nd):
+			s.send(w, 200, map[string]any{"ok": false, "msg": "未知引脚: " + ns + " / " + nd}, "application/json")
+			return
+		case ns == nd:
+			s.send(w, 200, map[string]any{"ok": false, "msg": "SCL 与 SDA 不能是同一根针"}, "application/json")
+			return
+		case na != "" && badPin(na):
+			s.send(w, 200, map[string]any{"ok": false, "msg": "未知引脚: " + na}, "application/json")
+			return
+		case na != "" && (na == ns || na == nd):
+			s.send(w, 200, map[string]any{"ok": false, "msg": "告警针脚不能与 PSCL/PSDA 相同"}, "application/json")
+			return
+		}
+		// 最终组合无冲突: 若告警针脚要变, 先解除旧告警针脚占用 (旧针脚本就是输入,
+		// 只清逻辑占用), 让新 SCL/SDA 可以使用它; 切换失败时回滚告警针脚。
+		prevAlert := s.Bus.alertPinName()
+		alertChanged := alertPtr != nil && *alertPtr != prevAlert
+		setAlert := func(name string) (bool, string) {
 			if alertMon != nil {
-				aok, amsg = alertMon.SetPin(*alertPtr)
-			} else {
-				aok, amsg = s.Bus.SetAlertPin(*alertPtr)
+				return alertMon.SetPin(name)
 			}
-			if !aok {
+			return s.Bus.SetAlertPin(name)
+		}
+		if alertChanged && prevAlert != "" {
+			if aok, amsg := setAlert(""); !aok {
+				s.send(w, 200, map[string]any{"ok": false, "msg": "无法释放旧告警针脚: " + amsg}, "application/json")
+				return
+			}
+		}
+		ok, msg := s.Bus.reconfigure(sclPtr, sdaPtr)
+		if !ok {
+			if alertChanged && prevAlert != "" {
+				setAlert(prevAlert) // 回滚, 保持原配置一致 (失败只能记日志: 无更优恢复手段)
+			}
+			scl, sda := s.Bus.pinNames() // 切换失败时以实际引脚字段为准 (可能已部分变更)
+			s.send(w, 200, map[string]any{
+				"ok": false, "msg": msg,
+				"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
+			}, "application/json")
+			return
+		}
+		if alertChanged {
+			// 告警针脚与 SCL/SDA 冲突或方向写失败必须如实报失败, 不得静默忽略
+			if aok, amsg := setAlert(*alertPtr); !aok {
+				scl, sda := s.Bus.pinNames()
 				s.send(w, 200, map[string]any{
 					"ok": false, "msg": "PSCL/PSDA 已应用, 但告警针脚设置失败: " + amsg,
-					"scl_pin": sclPtr, "sda_pin": sdaPtr, "alert_pin": s.Bus.alertPinName(),
+					"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
 				}, "application/json")
 				return
 			}

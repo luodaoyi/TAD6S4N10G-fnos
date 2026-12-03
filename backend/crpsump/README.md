@@ -58,12 +58,12 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s -w" -o crps-module .
 # 2. 上传到 NAS
 ssh 192.168.0.2 "mkdir -p /tmp/deploy"
 scp crps-module yufeise@192.168.0.2:/tmp/deploy/
-scp ui/static/{app.js,index.html,styles.css} yufeise@192.168.0.2:/tmp/deploy/   # UI 有改动时
+scp backend/crpsump/ui/static/{app.js,index.html,styles.css} yufeise@192.168.0.2:/tmp/deploy/   # UI 有改动时
 
 # 3. 安装并重启托管服务（NAS 上执行；先备份旧二进制）
 sudo cp -a /usr/local/apps/@appcenter/psu-monitor/bin/psu-monitor{,.bak-<旧版本>}
 sudo install -m755 /tmp/deploy/crps-module /usr/local/apps/@appcenter/psu-monitor/bin/psu-monitor
-sudo install -m644 /tmp/deploy/app.js /usr/local/apps/@appcenter/psu-monitor/ui/static/app.js
+sudo install -m644 /tmp/deploy/app.js /tmp/deploy/index.html /tmp/deploy/styles.css /usr/local/apps/@appcenter/psu-monitor/ui/static/
 sudo pkill -x psu-monitor; sudo systemctl restart trim_app_center
 
 # 4. 等 50 秒后验证（unix socket 直调 API）

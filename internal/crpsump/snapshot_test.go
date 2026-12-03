@@ -38,6 +38,9 @@ func resetSnapshotState(t *testing.T) {
 	statusSnap = nil
 	statusTs = time.Time{}
 	statusMu.Unlock()
+	bootStatusMu.Lock()
+	bootStatusSnap, bootStatusTs = nil, time.Time{}
+	bootStatusMu.Unlock()
 	statusFailCount.Store(0)
 	resetFieldFresh()
 	setReadWordOverride(nil)
@@ -106,7 +109,7 @@ func TestSnapshotOKRejectsStaleVout(t *testing.T) {
 	}
 
 	setFieldFreshAt("vout", now.Add(-5*time.Second))
-	markAllStatusRegsFresh(now.Add(-5*time.Second))
+	markAllStatusRegsFresh(now.Add(-5 * time.Second))
 	if !snapshotOK(snap, now) {
 		t.Fatal("新鲜 vout + 无故障 应判 ok")
 	}
@@ -479,7 +482,7 @@ func TestStaleAndUnknownFieldsThreeStates(t *testing.T) {
 	resetFieldFresh()
 	now := time.Now()
 	// FANS 曾读到但已过期; IOUT 从未读到且本轮缺失; 其余寄存器新鲜可读。
-	setFieldFreshAt(statusRegFreshKey("STATUS_FANS"), now.Add(-(FieldStaleAge+time.Second)))
+	setFieldFreshAt(statusRegFreshKey("STATUS_FANS"), now.Add(-(FieldStaleAge + time.Second)))
 	for _, name := range requiredStatusRegs {
 		if name == "STATUS_FANS" || name == "STATUS_IOUT" {
 			continue
@@ -573,5 +576,93 @@ func TestMergeSnapshotClearsFaultWhenReadZero(t *testing.T) {
 	f, _ := out["status_regs"].(map[string]any)["fault"].([]string)
 	if containsStr(f, "ot") {
 		t.Fatalf("温度寄存器成功读到 0 后应清除 ot 故障, fault=%v", f)
+	}
+}
+
+// 派生字段必须按合并后的基础遥测重算, 不能独立回填旧值 (coderabbit 评审项)。
+func TestMergeSnapshotRecomputesDerivedFields(t *testing.T) {
+	resetFieldFresh()
+	now := time.Now()
+	prev := map[string]any{
+		"pin": 100.0, "pout": 80.0, "efficiency": 80.0,
+		"vin": 230.0, "iin": 0.5, "pf": 0.7, "vout_calc": 12.0, "iout": 6.6,
+	}
+	cur := map[string]any{
+		"pin": 200.0, "pout": nil, "efficiency": nil,
+		"vin": 230.0, "iin": 0.5, "pf": nil, "vout_calc": nil, "iout": 6.6,
+	}
+	setFieldFreshAt("pin", now)
+	setFieldFreshAt("pout", now) // 有效期内: pout 回填 80 → 效率按 80/200 重算
+	out := mergeSnapshot(prev, cur, now)
+	if e, _ := out["efficiency"].(float64); e != 40 {
+		t.Fatalf("效率应按合并后的 pin/pout 重算为 40, got %v", out["efficiency"])
+	}
+	// pout 过期不再回填 → 派生字段留空, 不能沿用上一轮 80
+	resetFieldFresh()
+	setFieldFreshAt("pin", now)
+	setFieldFreshAt("pout", now.Add(-(FieldStaleAge + time.Second)))
+	cur2 := map[string]any{
+		"pin": 200.0, "pout": nil, "efficiency": nil,
+		"vin": 230.0, "iin": 0.5, "pf": nil, "vout_calc": nil, "iout": 6.6,
+	}
+	out2 := mergeSnapshot(prev, cur2, now)
+	if out2["efficiency"] != nil {
+		t.Fatalf("pout 过期时效率应留空, got %v", out2["efficiency"])
+	}
+}
+
+// 健康判定只认实测 vout: 推算值不能掩盖实测 0V (asura 评审项)。
+func TestSnapshotOKUsesMeasuredVout(t *testing.T) {
+	resetFieldFresh()
+	now := time.Now()
+	snap := map[string]any{
+		"vout": 12.0, "vout_measured": 0.0,
+		"status_regs": map[string]any{"fault": []string{}},
+	}
+	setFieldFreshAt("vout", now)
+	markAllStatusRegsFresh(now)
+	if snapshotOK(snap, now) {
+		t.Fatal("实测 0V + 推算 12V 不应判 ok")
+	}
+	snap["vout_measured"] = 12.0
+	if !snapshotOK(snap, now) {
+		t.Fatal("实测 12V 且寄存器无故障应判 ok")
+	}
+}
+
+// 状态字全零但详细寄存器报故障: 重读状态字非零时必须保留故障并采用新状态字
+// (coderabbit/asura 评审项)。
+func TestReadAllReReadStatusWordKeepsFault(t *testing.T) {
+	resetSnapshotState(t)
+	b := newConfiguredTestBus(t)
+	var swCalls atomic.Int32
+	setReadWordOverride(func(bus *Bus, cmd byte) *uint16 {
+		switch cmd {
+		case Cmd["STATUS_WORD"]:
+			if swCalls.Add(1) == 1 {
+				return u16p(0x0000) // 首次读到零
+			}
+			return u16p(0x8000) // 读完详细寄存器后重读到真实输出故障
+		case Cmd["READ_VOUT"]:
+			return u16p(0x1800) // 12V
+		case Cmd["VOUT_MODE"]:
+			return u16p(0x0017)
+		}
+		return nil
+	})
+	setReadByteOverride(func(bus *Bus, cmd byte) *uint8 {
+		if cmd == Cmd["STATUS_VOUT"] {
+			return u8p(0x80) // bit7 输出过压故障
+		}
+		return u8p(0)
+	})
+	out := readAll(b)
+	regs, _ := out["status_regs"].(map[string]any)
+	f, _ := regs["fault"].([]string)
+	if !containsStr(f, "vout_ov") {
+		t.Fatalf("重读状态字非零时应保留输出过压故障, fault=%v", f)
+	}
+	if out["status_raw"] != "8000" {
+		t.Fatalf("应采用重读到的状态字 8000, got %v", out["status_raw"])
 	}
 }

@@ -127,7 +127,8 @@
     $("fan-rpm").textContent = fmt(data.fan, "%.0f");
     if (data.fan_mode) { lastKnownMode = data.fan_mode; setModeUI(data.fan_mode); }
 
-    var ok = data.ok === true;
+    // 后台快照超过 15s 未刷新时 stale=true: 陈旧数据不得显示"正常"
+    var ok = data.ok === true && data.stale !== true;
     var bannerText;
     if (data.error === "gpio-not-configured") {
       bannerText = "尚未设置 GPIO 引脚，请在上方配置 PSCL / PSDA";
@@ -135,6 +136,8 @@
       bannerText = "未检测到电源(GPIO) 连接";
     } else if (ok) {
       bannerText = "电源状态正常";
+    } else if (data.stale === true) {
+      bannerText = "数据可能过期，请稍后刷新";
     } else {
       bannerText = "电源异常 / 状态字 0x" + (data.status_raw || "????");
     }
@@ -529,10 +532,20 @@
       }
       if (!hit) { enTip.style.display = "none"; return; }
       enTip.textContent = hit.date + " · " + (hit.wh / 1000).toFixed(3) + " kWh";
-      var left = mx + 10;
-      if (left + 150 > rect.width) left = mx - 160;
+      // 提示框绝对定位在 .energy-panel 内, 而 mx/my 相对画布, 原点不同;
+      // 先换算画布在定位父容器中的偏移, 否则提示框会偏离悬停柱 (coderabbit 评审项)
+      var baseX = 0, baseY = 0, panelW = rect.width;
+      var parent = enTip.offsetParent;
+      if (parent) {
+        var pr = parent.getBoundingClientRect();
+        baseX = rect.left - pr.left;
+        baseY = rect.top - pr.top;
+        panelW = parent.clientWidth;
+      }
+      var left = baseX + mx + 10;
+      if (left + 150 > panelW) left = baseX + mx - 160;
       enTip.style.left = left + "px";
-      enTip.style.top = (my - 30) + "px";
+      enTip.style.top = (baseY + my - 30) + "px";
       enTip.style.display = "block";
     });
     enCv.addEventListener("mouseleave", function () {
