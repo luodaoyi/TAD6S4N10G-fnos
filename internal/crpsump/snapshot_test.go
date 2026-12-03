@@ -178,7 +178,7 @@ func TestStaleFieldListReportsMissingAndExpired(t *testing.T) {
 	setFieldFreshAt("vin", now)                                      // 新鲜且本轮有值
 	snap := map[string]any{"vin": 230.0}                             // vout 缺失
 
-	list := staleFieldList(snap, now)
+	list := staleFieldListWithMissing(snap, now, firstMissingStatusRegs(snap))
 	if !containsStr(list, "vout") {
 		t.Fatalf("应报告过期缺失的 vout, got %v", list)
 	}
@@ -500,8 +500,8 @@ func TestStaleAndUnknownFieldsThreeStates(t *testing.T) {
 	}
 	snap := map[string]any{"status_regs": regs}
 
-	sf := staleFieldList(snap, now)
-	uf := unknownFieldList(snap)
+	sf := staleFieldListWithMissing(snap, now, firstMissingStatusRegs(snap))
+	uf := firstMissingStatusRegs(snap)
 	// 过期: FANS 在 stale_fields, 不在 unknown_fields
 	if !containsStr(sf, statusRegFreshKey("STATUS_FANS")) {
 		t.Fatalf("过期的 FANS 应在 stale_fields, got %v", sf)

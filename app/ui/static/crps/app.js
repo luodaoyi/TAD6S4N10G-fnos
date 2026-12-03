@@ -144,6 +144,11 @@
     if (nowOk) { try { localStorage.setItem("crps-cfg", "1"); } catch (e) { /* 不可用则跳过 */ } }
     if (nowOk && !wasOk) pollEnergy(); // 刚显示: canvas 离开 display:none, 立即补拉耗电渲染, 不等 10s 轮询
     $("status-banner").classList.remove("net-err");
+    // 未知(从未读到) 与 过期(曾读到后缺失) 分开显示, 避免把两种缺失混成同一个 "--"
+    var unknownSet = {};
+    (data.unknown_fields || []).forEach(function (k) { unknownSet[k] = 1; });
+    var staleSet = {};
+    (data.stale_fields || []).forEach(function (k) { staleSet[k] = 1; });
     METRIC_DEFS.forEach(function (m) {
       var v = data[m.key];
       var extra = "";
@@ -153,6 +158,10 @@
       if (m.key === "iin" && data.iin === null && data.iin_calc != null) {
         v = data.iin_calc;
         extra = "由 PIN/VIN 推算";
+      }
+      if (v === null || v === undefined) {
+        if (unknownSet[m.key]) extra = "未知（从未读到）";
+        else if (staleSet[m.key]) extra = "已过期（暂无新数据）";
       }
       setMetric(m.key, v, m.fmt, extra);
     });

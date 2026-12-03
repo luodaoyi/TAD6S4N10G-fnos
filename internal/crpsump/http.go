@@ -115,8 +115,11 @@ func refreshStatusSnapshot(bus *Bus) {
 		statusMu.Unlock()
 		snap = mergeSnapshot(prev, snap, now)
 		snap["ok"] = snapshotOK(snap, now)
-		snap["stale_fields"] = staleFieldList(snap, now)
-		snap["unknown_fields"] = unknownFieldList(snap)
+		// 每轮只算一次首次缺失: unknown_fields 直接复用, stale_fields 传入合并,
+		// 避免重复加锁/分配/排序 (asura 评审项)。
+		missing := firstMissingStatusRegs(snap)
+		snap["unknown_fields"] = missing
+		snap["stale_fields"] = staleFieldListWithMissing(snap, now, missing)
 		statusFailCount.Store(0) // 总线有响应 → 不是总线卡死, 复位计数清零
 		statusMu.Lock()
 		statusSnap = snap
@@ -256,8 +259,10 @@ func recomputeDerived(s map[string]any) {
 //  2. 关键状态寄存器首次缺失 (从未读到) —— 这类字段没有时间戳, 若只遍历时间戳就会漏标,
 //     导致 ok=false 时 stale_fields 仍为空 (luodaoyi 评审项)。
 //
-// 两类用 unknownFieldList 区分: 命中 unknown_fields 的属"未知(从未读到)", 其余属"过期"。
-func staleFieldList(snap map[string]any, now time.Time) []string {
+// 两类用 unknown_fields 区分: 命中 unknown_fields 的属"未知(从未读到)", 其余属"过期"。
+// 注意: 首次缺失字段仍并入 stale_fields (兼容既有"缺项可见"语义), 前端按 unknown_fields
+// 优先显示"未知", 其余显示"过期"。
+func staleFieldListWithMissing(snap map[string]any, now time.Time, firstMissing []string) []string {
 	fieldFresh.Lock()
 	tsCopy := make(map[string]time.Time, len(fieldFresh.ts))
 	for k, t := range fieldFresh.ts {
@@ -291,7 +296,7 @@ func staleFieldList(snap map[string]any, now time.Time) []string {
 		}
 	}
 	// 2) 关键寄存器首次缺失 (从未读到) → 同样标出, 使缺项可见
-	for _, fk := range firstMissingStatusRegs(snap) {
+	for _, fk := range firstMissing {
 		set[fk] = true
 	}
 	out := make([]string, 0, len(set))
@@ -324,12 +329,6 @@ func firstMissingStatusRegs(snap map[string]any) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// unknownFieldList 列出"从未成功读到、本轮仍缺失"的关键寄存器 (首次缺失 = 未知),
-// 供前端把这类字段显示为"未知", 与 staleFieldList 中"曾读到后过期"的字段区分开。
-func unknownFieldList(snap map[string]any) []string {
-	return firstMissingStatusRegs(snap)
 }
 
 // snapshotOK 由合并后的快照判定 ok: 输出电压与状态寄存器都必须是近期真实读到的新鲜值,
@@ -445,8 +444,9 @@ func cachedStatus(bus *Bus) map[string]any {
 	if snap != nil {
 		now := time.Now()
 		snap["ok"] = snapshotOK(snap, now)
-		snap["stale_fields"] = staleFieldList(snap, now)
-		snap["unknown_fields"] = unknownFieldList(snap)
+		missing := firstMissingStatusRegs(snap)
+		snap["unknown_fields"] = missing
+		snap["stale_fields"] = staleFieldListWithMissing(snap, now, missing)
 		snap["stale"] = false
 	}
 	bootStatusSnap, bootStatusTs = snap, time.Now()
