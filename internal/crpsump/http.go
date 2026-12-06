@@ -39,6 +39,10 @@ var (
 	// 定时刷新与告警触发的刷新若交错, 较旧的一轮可能在新一轮发布后覆盖它,
 	// 把新故障回退成旧状态 (asura 评审项)。
 	refreshMu sync.Mutex
+	// configMu 串行化 GPIO 配置改动 (/api/config + /api/detect), 防止并发请求下
+	// A 请求写 alert=Pin21 但在 monitor 启动前被 B 请求覆盖成 Pin22, 最终磁盘存 Pin22
+	// 但 monitor 仍在采 Pin21 —— 配置与监控采样不一致 (asura 二审)。
+	configMu sync.Mutex
 	// bootStatus* 启动期快照未就绪时的回退结果缓存: 每个刷新周期最多做一次实时读,
 	// 避免电源未接时每个 HTTP 轮询都触发一整轮 bitbang (asura 评审项)。
 	bootStatusMu   sync.Mutex
@@ -1020,6 +1024,8 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		s.send(w, 200, map[string]any{"ok": ok, "mode": s.Bus.fanModeNow(), "pct": pct}, "application/json")
 	case "/api/config":
+		configMu.Lock()
+		defer configMu.Unlock()
 		if s.Bus == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-gpio"}, "application/json")
 			return
@@ -1087,10 +1093,16 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		}
 		ok, msg := s.Bus.reconfigure(sclPtr, sdaPtr)
 		if !ok {
+			// reconfigure 失败: 先把 bus 针脚恢复, 再恢复 alert pin (asura 二审:
+			// 此时 prevAlert 可能已被 reconfigure 分配给 SCL/SDA, 直接 setAlert(prevAlert)
+			// 会因 pin == scl/sda 校验拒绝)
+			s.Bus.reconfigure(&curScl, &curSda)
 			if alertChanged && prevAlert != "" {
-				setAlert(prevAlert) // 回滚, 保持原配置一致 (失败只能记日志: 无更优恢复手段)
+				if aok, amsg := setAlert(prevAlert); !aok {
+					Logf("GPIO 回滚: 恢复告警针脚 %s 失败: %v (bus 已恢复 %s/%s)", prevAlert, amsg, curScl, curSda)
+				}
 			}
-			scl, sda := s.Bus.pinNames() // 切换失败时以实际引脚字段为准 (可能已部分变更)
+			scl, sda := s.Bus.pinNames()
 			s.send(w, 200, map[string]any{
 				"ok": false, "msg": msg,
 				"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
@@ -1120,6 +1132,8 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 			"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
 		}, "application/json")
 	case "/api/detect":
+		configMu.Lock()
+		defer configMu.Unlock()
 		if s.Bus == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-gpio"}, "application/json")
 			return

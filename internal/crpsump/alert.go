@@ -127,6 +127,12 @@ func (m *AlertMonitor) sample() {
 
 // recordEdge 记录一次告警边沿; 拉低时立即读 STATUS_WORD 并刷新整页快照
 func (m *AlertMonitor) recordEdge(lvl int) {
+	// bus 未配置时不得做任何 PMBus 读取 —— 避免 initCrps 用 Pin21 触发的 assertion
+	// 去驱动默认 Pin19/Pin20 (asura 二审: Alert assertions drive GPIO before bus configured)
+	if !m.bus.isConfigured() {
+		Logf("SMBALERT# 忽略: bus 未 configured")
+		return
+	}
 	ev := AlertEvent{Ts: time.Now().Unix(), Type: "clear"}
 	if lvl == alertAssertLevel {
 		ev.Type = "assert"

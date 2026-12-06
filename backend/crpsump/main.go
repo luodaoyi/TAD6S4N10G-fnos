@@ -92,8 +92,11 @@ func main() {
 		}
 		ln, err = net.Listen("unix", *sockPath)
 		if err == nil {
-			_ = os.Chmod(*sockPath, 0750)
-			crpsump.Logf("listening on unix socket %s (0750)", *sockPath)
+			// 0660: pathname socket 的 accept 连接需要 write 权限, 同组 gateway 才能 connect
+			if errChmod := os.Chmod(*sockPath, 0660); errChmod != nil {
+				crpsump.Logf("unix socket chmod 0660 失败 (权限/容器): %v — 普通用户 connect 可能受限", errChmod)
+			}
+			crpsump.Logf("listening on unix socket %s (0660)", *sockPath)
 		}
 	} else {
 		ln, err = net.Listen("tcp", fmt.Sprintf("%s:%d", *addr, *port))

@@ -182,7 +182,8 @@
     if (typeof data.pin === "number") $("en-power").textContent = data.pin.toFixed(1);
     if (data.fan_mode) { lastKnownMode = data.fan_mode; setModeUI(data.fan_mode); }
 
-    var ok = data.ok === true;
+    var stale = data.stale === true;
+    var ok = data.ok === true && !stale;
     var al = data.alert || {};
     var alertOn = !!(al.enabled && al.active);
     var bannerText;
@@ -190,6 +191,8 @@
       bannerText = "尚未选择引脚，请先在上方配置 PSCL / PSDA";
     } else if (data.error === "no-gpio") {
       bannerText = "未检测到电源，请检查供电与接线";
+    } else if (stale) {
+      bannerText = "⚠️ 数据过期（最近一次通信已断开）";
     } else if (ok) {
       bannerText = "电源工作正常";
     } else {
@@ -710,7 +713,12 @@
       })
       .catch(function (e) {
         gpioDetect.disabled = false;
-        gpioMsgShow(false, "识别失败: " + e.message);
+        // 保留已设置的 cleanup_failed 警告, 不让请求失败覆盖它 (asura 二审: retry 失败隐藏 cleanup 警告)
+        if (gpioCleanupWarn) {
+          gpioMsgShow(false, gpioCleanupWarn + " · 请求失败: " + e.message);
+        } else {
+          gpioMsgShow(false, "识别失败: " + e.message);
+        }
       });
   });
 
@@ -783,7 +791,7 @@
     $("en-total").textContent = enVal(d.total_wh);
     $("en-today").textContent = enVal(d.today_wh);
     $("en-month").textContent = enVal(d.month_wh);
-    $("en-power").textContent = d.pin_w != null ? Number(d.pin_w).toFixed(1) : "--";
+    // en-power 由 status 轮询统一负责, 不再从 energy 覆盖 (asura 二审: 独立 poll 覆盖实时功耗卡片)
     var since = "";
     if (d.first_ts) {
       var t = new Date(d.first_ts * 1000);

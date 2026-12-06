@@ -126,6 +126,14 @@
     // 风扇转速只显示在风扇控制区(避免与上方参数网格重复)
     $("fan-rpm").textContent = fmt(data.fan, "%.0f");
     if (data.fan_mode) { lastKnownMode = data.fan_mode; setModeUI(data.fan_mode); }
+    // 手动模式下从快照 fan_duty 初始化 slider, 避免 reload 后停在 HTML 默认 10% (asura 二审)
+    if (data.fan_mode === "manual" && data.fan_duty != null && slider) {
+      var duty = Math.round(data.fan_duty);
+      if (duty >= 10 && duty <= 100 && slider.value !== String(duty)) {
+        slider.value = String(duty);
+        if (pctLabel) pctLabel.textContent = duty + "%";
+      }
+    }
 
     // 后台快照超过 15s 未刷新时 stale=true: 陈旧数据不得显示"正常"
     var ok = data.ok === true && data.stale !== true;
@@ -368,12 +376,15 @@
       .then(function (r) { return r.json(); })
       .then(function (d) {
         gpioDetect.disabled = false;
-        if (d && d.found) {
+        if (d && d.found && d.ok) {
           gpioMsgShow(true, "已自动探测到接线：PSCL=" + d.scl_pin + " PSDA=" + d.sda_pin + "，开始读取");
           if (sclSel && d.scl_pin) sclSel.value = d.scl_pin;
           if (sdaSel && d.sda_pin) sdaSel.value = d.sda_pin;
           loadGpioConfig();   // 刷新下拉动态标注
           setTimeout(poll, 300);
+        } else if (d && d.found && !d.ok) {
+          // 探测到正确的 PSCL/PSDA, 但实际应用 (reconfigure) 失败
+          gpioMsgShow(false, (d && d.msg && "探测到接线但应用失败 (" + d.msg + ")") || "探测到接线但应用失败，请检查硬件后重试");
         } else {
           gpioMsgShow(false, (d && d.msg) || "未探测到电源接线，请检查线缆后重试");
         }
