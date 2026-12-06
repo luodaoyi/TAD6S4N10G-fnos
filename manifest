@@ -1,5 +1,5 @@
 appname=tad-module
-version=1.0.5
+version=1.0.6
 display_name=TAD6S4N模块
 desc=面向 TAD6S4N10G 的温度、功耗、三曲线风扇、硬盘面板、GPIO 按键与脱敏调试报告模块。
 source=thirdparty
@@ -14,4 +14,4 @@ desktop_applaunchname=tad-module.Application
 checkport=false
 disable_authorization_path=false
 micro_app=true
-changelog=v1.0.5：修复 DSM 启动与安装向导、端口预检及桌面入口，保护配置和凭据迁移；包含 CRPS 自动风扇诊断、关机耗电统计落盘和 GPIO 日志修复。
+changelog=v1.0.6：补齐 DSM 桌面图标高分辨率尺寸（64/72/96/128/192/256），图标缩放改用面积平均降采样。
