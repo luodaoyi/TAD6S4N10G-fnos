@@ -36,14 +36,16 @@ func main() {
 		_ = os.WriteFile(*pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
 	}
 
-	// 读取 GPIO 引脚配置 (scl_pin / sda_pin), 缺省用默认
+	// 读取 GPIO 引脚配置 (scl_pin / sda_pin / alert_pin), 缺省用默认
 	sclPin, sdaPin := crpsump.DefaultSCL, crpsump.DefaultSDA
+	alertPin := ""
 	configured := false
 	if *cfgPath != "" {
 		if data, err := os.ReadFile(*cfgPath); err == nil {
 			var cfg struct {
-				Scl string `json:"scl_pin"`
-				Sda string `json:"sda_pin"`
+				Scl   string `json:"scl_pin"`
+				Sda   string `json:"sda_pin"`
+				Alert string `json:"alert_pin"`
 			}
 			if json.Unmarshal(data, &cfg) == nil {
 				if cfg.Scl != "" {
@@ -52,7 +54,10 @@ func main() {
 				if cfg.Sda != "" {
 					sdaPin = cfg.Sda
 				}
-				configured = true // 有配置文件 = 已在界面设置过 GPIO
+				alertPin = cfg.Alert
+				// 仅完整引脚对才算已配置 (与宿主 backend/powerguard/main.go 对齐):
+				// 空文件 {} 或缺字段不得在启动时触发 GPIO 方向初始化
+				configured = cfg.Scl != "" && cfg.Sda != ""
 			}
 		} else {
 			crpsump.Logf("警告: 读取 GPIO 配置失败 (%s): %v", *cfgPath, err)
@@ -60,6 +65,12 @@ func main() {
 	}
 
 	bus := crpsump.NewBus(sclPin, sdaPin, configured)
+	// SMBALERT# 监测针脚 (可选, 与宿主对齐): 与 SCL/SDA 冲突时 SetAlertPin 会拒绝
+	if alertPin != "" {
+		if ok, msg := bus.SetAlertPin(alertPin); !ok {
+			crpsump.Logf("警告: alert_pin %s 不可用: %s", alertPin, msg)
+		}
+	}
 	srv := &crpsump.AppServer{Bus: bus, WebRoot: *webRoot, ConfigPath: *cfgPath}
 
 	// 耗电统计文件路径: --energy > 与 config 同目录 > 当前目录
@@ -76,6 +87,9 @@ func main() {
 	srv.LifecycleCtx = ctx
 	energy, energyStop := crpsump.StartEnergy(bus, ep, ctx)
 	crpsump.StartStatusRefresher(bus, ctx) // 状态快照后台刷新: 页面首开即有数据
+	// SMBALERT# 监测 (与宿主对齐): StartAlerts 内部会判断 alertPin 是否设置
+	historyPath := filepath.Join(filepath.Dir(ep), "alerts.json")
+	crpsump.StartAlerts(bus, historyPath)
 
 	// 启动自检: 仅在 GPIO 已配置后才读取电源
 	crpsump.LogStartup(bus, sclPin, sdaPin)
