@@ -342,6 +342,11 @@ func snapshotOK(s map[string]any, now time.Time) bool {
 	if s == nil {
 		return false
 	}
+	// STATUS_WORD 本轮必须成功读到: 摘要故障 (summary_other/summary_unknown/summary_memory)
+	// 只在本轮 sw!=nil 时由 decodeStatusRegs 生成, sw==nil 时完全不可知, 不能判正常
+	if !fieldIsFresh("status_raw", now) {
+		return false
+	}
 	// 输出电压必须新鲜 (不能用过期旧值或 POUT/IOUT 推算值判定健康)
 	if !fieldIsFresh("vout", now) {
 		return false
@@ -731,18 +736,21 @@ func readAll(b *Bus) map[string]any {
 	if voutFinal == nil {
 		voutFinal = calcVout
 	}
-	// ok 语义 = "通信成功且输出正常"。
+	// ok 语义 = "本轮通信完整成功且输出正常"。
 	// 必须同时满足:
-	//   1) 输出电压实测值 > 1V (非推算值兜底)
-	//   2) 详细状态寄存器无锁存故障 (status_regs.fault)
-	//   3) STATUS_WORD 未被丢弃 (摘要位 summary_other/summary_mfr 已在 fault 里)
-	//   4) POWER_GOOD# 未被拉低 (已追加 pgood_low 到 warn, 单独检查 psok=false 兜底)
+	//   1) STATUS_WORD 本轮成功读到且非垃圾 (否则摘要故障不可知, 不能判正常)
+	//   2) 输出电压实测值 > 1V (非推算值兜底)
+	//   3) 详细状态寄存器 + 摘要位均无故障 (status_regs.fault)
+	//   4) POWER_GOOD# 未被拉低 (psok=true; pgood_low 已追加到 warn)
+	// 注: 上一轮 sw==nil 时 decodeStatusRegs 会把 psok 设为 false, 所以即使 statusWordOk
+	//     这项没加, okFlag 也会因 psok=false 而判 false —— 但显式加上更清晰 (asura 五审)。
+	statusWordOk := sw != nil && !statusWordGarbage(*sw)
 	faults, _ := statusRegs["fault"].([]string)
 	psok := true
 	if p, ok := statusRegs["psok"].(bool); ok {
 		psok = p
 	}
-	okFlag := vout != nil && *vout > 1 && len(faults) == 0 && psok
+	okFlag := statusWordOk && vout != nil && *vout > 1 && len(faults) == 0 && psok
 	return attachAlert(map[string]any{
 		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,

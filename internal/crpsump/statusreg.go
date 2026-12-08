@@ -7,8 +7,8 @@ import "fmt"
 // 这些寄存器是"锁存型"故障位: 置位后一直保持, 读到即视为已读。页面只做展示,
 // 与 STATUS_WORD 一起每 3 秒刷新一轮, 故障发生时由 SMBALERT# 监测立即刷新。
 //
-// 位定义依据 PMBus 规范; POUT_OP 使用厂商扩展位 (Murata/多数 CRPS 实现):
-// STATUS_IOUT bit0=过功率告警, bit1=过功率故障, bit7=输出过流故障, bit5=输出过流告警。
+// 位定义依据 PMBus 规范 v1.3 Part II, 缺失的故障位 (如 IOUT_UC_FAULT/UT_FAULT 等)
+// 已补齐, 否则它们会置位 STATUS_WORD 摘要位但 decodeStatusRegs 不会追加故障条目。
 
 type statusBitDef struct {
 	Reg  string // Cmd 表里的寄存器名
@@ -18,30 +18,59 @@ type statusBitDef struct {
 }
 
 var statusBitDefs = []statusBitDef{
+	// STATUS_INPUT: VIN 欠压/过压, IIN 过流
 	{"STATUS_INPUT", 5, "vin_uv", "warn"},
 	{"STATUS_INPUT", 6, "vin_ov", "warn"},
 	{"STATUS_INPUT", 4, "vin_uv", "fault"},
 	{"STATUS_INPUT", 7, "vin_ov", "fault"},
+	{"STATUS_INPUT", 1, "iin_oc", "fault"}, // IIN_OC_FAULT (PMBus 标准)
 
+	// STATUS_VOUT: VOUT 欠压/过压
 	{"STATUS_VOUT", 5, "vout_uv", "warn"},
 	{"STATUS_VOUT", 6, "vout_ov", "warn"},
 	{"STATUS_VOUT", 4, "vout_uv", "fault"},
 	{"STATUS_VOUT", 7, "vout_ov", "fault"},
 
+	// STATUS_IOUT: 输出过流/过功率, 以及欠流/低压过流 (PMBus 标准缺失位)
 	{"STATUS_IOUT", 5, "iout_oc", "warn"},
 	{"STATUS_IOUT", 0, "pout_op", "warn"},
 	{"STATUS_IOUT", 7, "iout_oc", "fault"},
 	{"STATUS_IOUT", 1, "pout_op", "fault"},
+	{"STATUS_IOUT", 4, "iout_uc", "fault"},    // IOUT_UC_FAULT
+	{"STATUS_IOUT", 6, "iout_oc_lv", "fault"},  // IOUT_OC_LV_FAULT
 
+	// STATUS_TEMPERATURE: 过温 (OT) / 欠温 (UT)
 	{"STATUS_TEMPERATURE", 6, "ot", "warn"},
 	{"STATUS_TEMPERATURE", 7, "ot", "fault"},
+	{"STATUS_TEMPERATURE", 4, "ut", "fault"}, // UT_FAULT (PMBus 标准缺失位)
 
+	// STATUS_FANS: 风扇故障/告警
 	{"STATUS_FANS", 5, "fan", "warn"},
 	{"STATUS_FANS", 7, "fan", "fault"},
 
-	{"STATUS_CML", 4, "memory", "fault"},
-	{"STATUS_CML", 1, "comm", "fault"},
+	// STATUS_CML: 按 PMBus 规范映射 (asura 五审修正原错误映射):
+	//   bit1=invalid/unsupported data, bit3=memory fault, bit4=processor fault, bit6=comm fault
+	{"STATUS_CML", 1, "invalid_data", "fault"},
+	{"STATUS_CML", 3, "memory", "fault"},
+	{"STATUS_CML", 4, "processor", "fault"},
+	{"STATUS_CML", 6, "comm", "fault"},
 }
+
+// summaryFaultIDs 是 STATUS_WORD 中无 detail 寄存器覆盖的摘要异常位对应的 fault ID。
+// 这些 ID 不来自 statusBitDefs (那些只覆盖有 detail 寄存器的位), 必须在
+// preserveLatchedStatus 里独立处理才能在上一轮读失败/本轮 sw==nil 时保留锁存状态。
+// PMBus STATUS_WORD 有摘要异常的位:
+//   bit9  (0x0200) OTHER         → fault  summary_other
+//   bit8  (0x0100) UNKNOWN       → fault  summary_unknown
+//   bit5  (0x0020) MEMORY       → fault  summary_memory (仅非易失性存储故障, 非 STATUS_CML.memory)
+// 有 detail 寄存器的摘要位 (bit15/14/13/12/10/7) 由对应的 statusBitDefs 覆盖, 不需在此列出。
+var summaryFaultIDs = []string{
+	"summary_other", "summary_unknown", "summary_memory",
+}
+
+// summaryWarnIDs 是 STATUS_WORD 中无 detail 寄存器覆盖的状态告警位对应的 warn ID。
+// 目前仅 bit11 POWER_GOOD# 低有效时追加 pgood_low (非故障, 但影响 psok 判定)。
+var summaryWarnIDs = []string{"pgood_low"}
 
 // 状态寄存器名 -> JSON 字段名 (原始字节, 供排查)
 var statusRegKeys = map[string]string{
@@ -77,10 +106,18 @@ func readStatusRegs(b *Bus) map[string]*uint8 {
 // decodeStatusRegs 把寄存器位译为前端可直接渲染的结构:
 // warn/fault 为置位项 ID 列表, vout/... 为原始字节, psok/vout_ready 为电源状态。
 //
-// 摘要异常折叠 (asura 四审): STATUS_WORD 的 bit12 OTHER 与 bit8 MFR_SPECIFIC 在 PMBus
-// 规范里没有对应的 detail 状态寄存器, 单看 status_regs.fault 永远看不到; bit11 POWER_GOOD#
-// 低有效表示电源输出未就绪, 仅设 psok=false 不够 (snapshotOK 之前忽略了 psok)。
-// 置位时追加到 fault 列表, 让 okFlag/snapshotOK 以及前端 banner 都能看到。
+// 摘要异常折叠 (asura 四/五审):
+//   STATUS_WORD bit15/14/13/12/10/7 有对应的 detail 寄存器, 由 statusBitDefs 覆盖;
+//   其余置位但无 detail 寄存器的摘要位 (OTHER/UNKNOWN/MEMORY), 追加到 fault 列表,
+//   让 okFlag/snapshotOK 以及前端 banner 都能看到。
+//
+// 上一轮曾误将 bit12 (STATUS_TEMPERATURE, 有 detail 寄存器) 当作摘要异常追加 —— 导致
+// 温度告警 (非故障) 被误报为故障。已修正为只处理真正无 detail 寄存器覆盖的位。
+//
+// sw==nil 时 (STATUS_WORD 读失败或被判垃圾): psok/vout_ready 保守设为 false, 不用
+// vout>1 推断正常 —— 摘要故障不可知时必须保持"不确定"状态, 由 snapshotOK 拒绝判正常
+// (status_raw 未标记新鲜)。上一轮判出的 summary 故障在 mergeSnapshot 的
+// preserveLatchedStatus 里保留 (见 summaryFaultIDs / summaryWarnIDs)。
 func decodeStatusRegs(regs map[string]*uint8, sw *uint16, vout *float64) map[string]any {
 	warn := []string{}
 	fault := []string{}
@@ -108,25 +145,38 @@ func decodeStatusRegs(regs map[string]*uint8, sw *uint16, vout *float64) map[str
 		out["psok"] = *sw&0x0800 == 0
 		// VOUT bit15 置位表示输出有故障; 另需读到实际电压 > 0
 		out["vout_ready"] = *sw&0x8000 == 0 && vout != nil && *vout > 0
-		// 摘要异常位: OTHER (bit12) / MFR_SPECIFIC (bit8) 无 detail 寄存器覆盖
-		// —— 置位时追加 fault, 让 okFlag/snapshotOK 以及前端 banner 都能识别
-		if *sw&0x1000 != 0 {
+		// 真正无 detail 寄存器覆盖的摘要异常 (PMBus 规范) —— 置位时追加 fault:
+		//   bit9  OTHER (0x0200): 其它/厂商特定故障, 无 detail 寄存器
+		//   bit8  UNKNOWN/MFR_SPECIFIC (0x0100): 未知/厂商特定故障, 无 detail 寄存器
+		//   bit5  MEMORY (0x0020): 非易失性存储器故障 (注意与 STATUS_CML.memory 不同,
+		//                         后者是通信故障寄存器里的 memory fault 位)
+		// bit12=STATUS_TEMPERATURE / bit14=STATUS_IOUT / bit13=STATUS_INPUT /
+		// bit10=STATUS_FANS / bit7=STATUS_CML / bit15=STATUS_VOUT —— 这些都有 detail 寄存器,
+		// 由 statusBitDefs 覆盖, 不得在此追加 (上一轮错误地把 bit12 当摘要异常, 已删除)
+		if *sw&0x0200 != 0 {
 			fault = append(fault, "summary_other")
 		}
 		if *sw&0x0100 != 0 {
-			fault = append(fault, "summary_mfr")
+			fault = append(fault, "summary_unknown")
 		}
+		if *sw&0x0020 != 0 {
+			fault = append(fault, "summary_memory")
+		}
+		// POWER_GOOD# 低: 电源输出未就绪, 追加到 warn 并反映到 psok=false
 		if *sw&0x0800 != 0 {
-			// POWER_GOOD# 低: 电源输出未就绪, 视作状态异常 (非 detail 寄存器故障)
 			warn = append(warn, "pgood_low")
 		}
 		out["warn"] = warn
 		out["fault"] = fault
 	} else {
-		// 状态字读失败 (或丢帧被丢弃): 用实测输出电压推断, 保证字段始终存在且不误报故障
-		ready := vout != nil && *vout > 1
-		out["psok"] = ready
-		out["vout_ready"] = ready
+		// STATUS_WORD 本轮不可用 (读失败或被判垃圾):
+		// 不用 vout>1 推断 psok/vout_ready=true —— 摘要故障不可知, 保守设 false,
+		// 让 okFlag 和 snapshotOK 都判不正常 (见 http.go 的 okFlag/statusWordOk
+		// 检查与 snapshotOK 的 status_raw 新鲜度检查)。
+		// 上一轮判出的 summary 故障会在 mergeSnapshot 的 preserveLatchedStatus
+		// 里保留 (遍历 summaryFaultIDs / summaryWarnIDs)。
+		out["psok"] = false
+		out["vout_ready"] = false
 	}
 	return out
 }
@@ -143,9 +193,19 @@ func strSliceContains(s []string, v string) bool {
 
 // preserveLatchedStatus 对本轮读失败的寄存器, 把上一轮已锁存的 fault/warn 位保留到当前结果。
 // 锁存故障位置位后应保持, 直到成功读到该寄存器且该位清零; 读失败 (nil) 不等于"无故障"。
+//
+// asura 五审: 除了 statusBitDefs 里的 detail 寄存器位, 还必须保留 summary_other /
+// summary_unknown / summary_memory / pgood_low 这些不来自任何 detail 寄存器的摘要项 ——
+// 它们来自 STATUS_WORD 摘要位, 本轮 sw==nil 时不会重新生成, 但上一轮已锁存的必须保留,
+// 否则会在 sw 读失败+VOUT/detail 寄存器都可读时被清空成 ok=true。
+//
+// 参数 failed 是"本轮读失败的 detail 寄存器"集合 (STATUS_VOUT 等原始字节为 nil)。
+// summary 项不来自任何 detail 寄存器, 所以不受 failed 控制 —— 只要本轮没读到 STATUS_WORD
+// (即 decodeStatusRegs 走了 sw==nil 分支, 没有重新生成 summary 项), 就保留上一轮的值。
 func preserveLatchedStatus(cr, pr map[string]any, failed map[string]bool) {
 	if len(failed) == 0 {
-		return
+		// detail 寄存器都成功读到 —— 但 summary 项仍需检查: 如果本轮 sw==nil,
+		// decodeStatusRegs 不会生成 summary_*/pgood_low, 需要从上一轮保留
 	}
 	curFault, _ := cr["fault"].([]string)
 	curWarn, _ := cr["warn"].([]string)
@@ -163,6 +223,18 @@ func preserveLatchedStatus(cr, pr map[string]any, failed map[string]bool) {
 			if strSliceContains(prevWarn, d.ID) && !strSliceContains(curWarn, d.ID) {
 				curWarn = append(curWarn, d.ID)
 			}
+		}
+	}
+	// Summary 项保留: 只要上一轮有、本轮没有, 就保留 (本轮没有 = decodeStatusRegs
+	// 走了 sw==nil 分支, 没有重新生成 summary 项; 或 STATUS_WORD 读失败被判垃圾)
+	for _, id := range summaryFaultIDs {
+		if strSliceContains(prevFault, id) && !strSliceContains(curFault, id) {
+			curFault = append(curFault, id)
+		}
+	}
+	for _, id := range summaryWarnIDs {
+		if strSliceContains(prevWarn, id) && !strSliceContains(curWarn, id) {
+			curWarn = append(curWarn, id)
 		}
 	}
 	cr["fault"] = curFault
