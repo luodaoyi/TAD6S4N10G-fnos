@@ -97,6 +97,9 @@ func TestAlertMonitorEdgeDetect(t *testing.T) {
 	mock := newMockPIO()
 	b.pio = mock
 	port := GPPins["Pin21"].Port
+	// recordEdge 有 isConfigured guard (未配置总线不做 PMBus 读取), 本用例验证
+	// 已配置态的事件记录, 须先将总线置为已配置 (asura 三审: 否则用例必然失败)
+	b.setConfigured(true)
 	m := &AlertMonitor{bus: b, pin: "Pin21"}
 
 	mock.readMask[port] = 1 << uint(GPPins["Pin21"].Bit) // 起始释放态
@@ -140,8 +143,30 @@ func TestAlertMonitorEdgeDetect(t *testing.T) {
 	m.mu.Lock()
 	n = len(m.events)
 	m.mu.Unlock()
-	if n != 2 || m.events[0].Type != "clear" {
-		t.Fatalf("恢复应再记 1 条 clear 事件, 得到 %d 条 (%+v)", n, m.events)
+	// 事件顺序: 拉低确认先记 assert, 恢复确认再记 clear
+	if n != 2 || m.events[0].Type != "assert" || m.events[1].Type != "clear" {
+		t.Fatalf("应记 assert+clear 两条事件, 得到 %d 条 (%+v)", n, m.events)
+	}
+}
+
+// 未配置总线: recordEdge 的 isConfigured guard 必须丢弃边沿事件, 不做任何读取
+func TestAlertMonitorUnconfiguredDropsEdges(t *testing.T) {
+	stubPortAvailable(t, true)
+	b := NewBus("Pin19", "Pin20", false) // configured=false
+	mock := newMockPIO()
+	b.pio = mock
+	port := GPPins["Pin21"].Port
+	mock.readMask[port] = 1 << uint(GPPins["Pin21"].Bit)
+	m := &AlertMonitor{bus: b, pin: "Pin21"}
+	m.sample()
+	mock.readMask[port] = 0 // 拉低
+	m.sample()
+	m.sample() // 去抖确认 (active 会翻转, 但事件不得记录)
+	m.mu.Lock()
+	n := len(m.events)
+	m.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("未配置总线应丢弃全部边沿事件, 得到 %d 条", n)
 	}
 }
 
