@@ -366,6 +366,14 @@ func snapshotOK(s map[string]any, now time.Time) bool {
 	}
 	if regs, ok := s["status_regs"].(map[string]any); ok {
 		if f, ok := regs["fault"].([]string); ok && len(f) > 0 {
+			// fault 列表已包含 detail 寄存器故障 + decodeStatusRegs 追加的
+			// summary_other / summary_mfr (STATUS_WORD 未覆盖的摘要位, PMBus 规范无 detail 寄存器)
+			return false
+		}
+	}
+	// POWER_GOOD# 低有效: psok=false 表示输出未就绪, 即使 detail 寄存器无故障也不得判正常
+	if regs, ok := s["status_regs"].(map[string]any); ok {
+		if psok, ok := regs["psok"].(bool); ok && !psok {
 			return false
 		}
 	}
@@ -723,10 +731,18 @@ func readAll(b *Bus) map[string]any {
 	if voutFinal == nil {
 		voutFinal = calcVout
 	}
-	// ok 语义 = "通信成功且输出正常", 不再要求 STATUS_WORD 全零:
-	// 非关键状态位或一次丢帧不应让整页显示无数据; 真实故障由 status_regs.fault 表达。
+	// ok 语义 = "通信成功且输出正常"。
+	// 必须同时满足:
+	//   1) 输出电压实测值 > 1V (非推算值兜底)
+	//   2) 详细状态寄存器无锁存故障 (status_regs.fault)
+	//   3) STATUS_WORD 未被丢弃 (摘要位 summary_other/summary_mfr 已在 fault 里)
+	//   4) POWER_GOOD# 未被拉低 (已追加 pgood_low 到 warn, 单独检查 psok=false 兜底)
 	faults, _ := statusRegs["fault"].([]string)
-	okFlag := vout != nil && *vout > 1 && len(faults) == 0
+	psok := true
+	if p, ok := statusRegs["psok"].(bool); ok {
+		psok = p
+	}
+	okFlag := vout != nil && *vout > 1 && len(faults) == 0 && psok
 	return attachAlert(map[string]any{
 		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,

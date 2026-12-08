@@ -76,6 +76,11 @@ func readStatusRegs(b *Bus) map[string]*uint8 {
 
 // decodeStatusRegs 把寄存器位译为前端可直接渲染的结构:
 // warn/fault 为置位项 ID 列表, vout/... 为原始字节, psok/vout_ready 为电源状态。
+//
+// 摘要异常折叠 (asura 四审): STATUS_WORD 的 bit12 OTHER 与 bit8 MFR_SPECIFIC 在 PMBus
+// 规范里没有对应的 detail 状态寄存器, 单看 status_regs.fault 永远看不到; bit11 POWER_GOOD#
+// 低有效表示电源输出未就绪, 仅设 psok=false 不够 (snapshotOK 之前忽略了 psok)。
+// 置位时追加到 fault 列表, 让 okFlag/snapshotOK 以及前端 banner 都能看到。
 func decodeStatusRegs(regs map[string]*uint8, sw *uint16, vout *float64) map[string]any {
 	warn := []string{}
 	fault := []string{}
@@ -103,6 +108,20 @@ func decodeStatusRegs(regs map[string]*uint8, sw *uint16, vout *float64) map[str
 		out["psok"] = *sw&0x0800 == 0
 		// VOUT bit15 置位表示输出有故障; 另需读到实际电压 > 0
 		out["vout_ready"] = *sw&0x8000 == 0 && vout != nil && *vout > 0
+		// 摘要异常位: OTHER (bit12) / MFR_SPECIFIC (bit8) 无 detail 寄存器覆盖
+		// —— 置位时追加 fault, 让 okFlag/snapshotOK 以及前端 banner 都能识别
+		if *sw&0x1000 != 0 {
+			fault = append(fault, "summary_other")
+		}
+		if *sw&0x0100 != 0 {
+			fault = append(fault, "summary_mfr")
+		}
+		if *sw&0x0800 != 0 {
+			// POWER_GOOD# 低: 电源输出未就绪, 视作状态异常 (非 detail 寄存器故障)
+			warn = append(warn, "pgood_low")
+		}
+		out["warn"] = warn
+		out["fault"] = fault
 	} else {
 		// 状态字读失败 (或丢帧被丢弃): 用实测输出电压推断, 保证字段始终存在且不误报故障
 		ready := vout != nil && *vout > 1
