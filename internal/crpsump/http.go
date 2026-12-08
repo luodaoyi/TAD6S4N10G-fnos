@@ -1112,9 +1112,19 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		if alertChanged {
 			// 告警针脚与 SCL/SDA 冲突或方向写失败必须如实报失败, 不得静默忽略
 			if aok, amsg := setAlert(*alertPtr); !aok {
+				// 新告警针脚设置失败: 整体回滚到原配置 (asura 三审: prevAlert 已在
+				// 前面释放, 不恢复会丢告警监控, 运行态与 crps.json 不一致)。回滚顺序
+				// 与 reconfigure 失败分支一致: 先恢复 bus 针脚, 再恢复旧告警针脚
+				// (prevAlert 可能已被新 reconfigure 分配给 SCL/SDA, 回滚后冲突解除)。
+				s.Bus.reconfigure(&curScl, &curSda)
+				if prevAlert != "" {
+					if rok, rmsg := setAlert(prevAlert); !rok {
+						Logf("GPIO 回滚: 恢复告警针脚 %s 失败: %v (bus 已恢复 %s/%s)", prevAlert, rmsg, curScl, curSda)
+					}
+				}
 				scl, sda := s.Bus.pinNames()
 				s.send(w, 200, map[string]any{
-					"ok": false, "msg": "PSCL/PSDA 已应用, 但告警针脚设置失败: " + amsg,
+					"ok": false, "msg": "告警针脚设置失败, 已回滚原配置: " + amsg,
 					"scl_pin": scl, "sda_pin": sda, "alert_pin": s.Bus.alertPinName(),
 				}, "application/json")
 				return

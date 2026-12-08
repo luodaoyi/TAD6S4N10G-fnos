@@ -161,6 +161,35 @@ test('「自动识别保存」显式点击才发一次 detect POST；失败文�
   assert.match(msgText, /未探测到电源接线/, '后端 msg 应附加在固定文案后');
 });
 
+test('cleanup_failed 警告锁存: 重试的未知响应/网络失败不得覆盖安全提示', async () => {
+  // 场景 (asura 三审): cleanup_failed 表示针脚可能残留输出态, 该安全提示必须持续
+  // 显示; 后续重试若返回 403/500 JSON 等未知响应 (无 found/cleanup_failed) 或请求
+  // 直接抛错, 都不得用通用文案覆盖已锁存的警告。
+  let detectSeq = 0;
+  const { fetch } = recordingFetch((href) => {
+    if (href.includes('api/crps/detect')) {
+      detectSeq += 1;
+      if (detectSeq === 1) return { ok: false, found: false, cleanup_failed: true, msg: 'GPIO 清理失败, 针脚可能残留输出' };
+      return { ok: false, status: 403, msg: 'forbidden' }; // 未知响应: 无 found/cleanup_failed
+    }
+    return unconfiguredResponses(href);
+  });
+  const app = loadCrpsContext({ fetch });
+  await tick();
+
+  app.click('gpio-detect');
+  await tick();
+  const msgEl = app.element('gpio-msg');
+  assert.match(msgEl.textContent, /GPIO 清理失败/, '首次 cleanup_failed 文案应显示');
+
+  // 第二次重试返回未知响应: 锁存警告必须保留
+  app.click('gpio-detect');
+  await tick();
+  assert.equal(detectSeq, 2, '第二次点击发出重试请求');
+  assert.match(msgEl.textContent, /GPIO 清理失败/, '未知响应不得覆盖 cleanup_failed 锁存警告');
+  assert.doesNotMatch(msgEl.textContent, /检测信号失败/, '通用失败文案不得出现');
+});
+
 
 test('断线后 GPIO 提示跟随轮询状态: 可读→红字→恢复绿字', async () => {
   // 后端契约: STATUS_WORD 读回 nil 时 ok=null (通信断), 读回非零值时 ok=false 但 status_raw 有值 (电源故障)

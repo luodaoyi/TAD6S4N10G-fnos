@@ -708,7 +708,8 @@
             return;
           }
           // 保留固定引导文案, 末尾附带后端 msg 便于排查 (如 I2C 超时/总线忙等细节)
-          gpioMsgShow(false, "检测信号失败，请重新接线保证正确连接信号线。" + ((d && d.msg) ? "（" + d.msg + "）" : ""));
+          // cleanup_failed 锁存警告优先显示, 不被未知响应 (403/500 JSON 或 {}) 覆盖
+          gpioMsgShow(false, gpioCleanupWarn || ("检测信号失败，请重新接线保证正确连接信号线。" + ((d && d.msg) ? "（" + d.msg + "）" : "")));
         }
       })
       .catch(function (e) {
