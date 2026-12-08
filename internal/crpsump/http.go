@@ -200,10 +200,18 @@ func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
 					failed[name] = true
 				}
 			}
+			// swOK: 本轮 STATUS_WORD 是否成功读到且非垃圾 (sw != nil && !statusWordGarbage)
+			// readAll 在 sw 有效时才给 status_raw 赋非 nil 值, 否则保持 nil。
+			// 传给 preserveLatchedStatus 控制 summary 条目的锁存行为:
+			//   - swOK=true (STATUS_WORD 本轮有效) → 不保留上一轮 summary 条目, 让当前结果决定
+			//   - swOK=false (STATUS_WORD 本轮无效) → 保留上一轮 summary 条目, 否则摘要故障会被吞掉
+			// 这样"上一轮 summary_other, 本轮 STATUS_WORD=0x0000"就会正确清零 summary_other,
+			// 而不是永远锁存 (asura 六审核心 bug)。
+			swOK := cur["status_raw"] != nil
 			// 读失败的寄存器保留其上一轮已锁存的 fault/warn 位: 锁存故障不应因单次读失败
 			// 就被清除显示 (只有成功读到该寄存器且位清零才清除), 否则持续的单寄存器读失败
 			// 会掩盖真实故障 (coderabbit 评审项)。
-			preserveLatchedStatus(cr, pr, failed)
+			preserveLatchedStatus(cr, pr, failed, swOK)
 			// 再按各自寄存器新鲜度补齐原始字节 (不用整组时间):
 			// 某寄存器本轮读失败但仍在有效期内 → 带上一轮值避免前端 null;
 			// 超过有效期仍读不到 → 保持 nil (未知), 不被其它寄存器的新鲜度"带活"。
@@ -342,7 +350,7 @@ func snapshotOK(s map[string]any, now time.Time) bool {
 	if s == nil {
 		return false
 	}
-	// STATUS_WORD 本轮必须成功读到: 摘要故障 (summary_other/summary_unknown/summary_memory)
+	// STATUS_WORD 本轮必须成功读到: 摘要故障 (summary_other/summary_unknown/summary_mfr)
 	// 只在本轮 sw!=nil 时由 decodeStatusRegs 生成, sw==nil 时完全不可知, 不能判正常
 	if !fieldIsFresh("status_raw", now) {
 		return false
