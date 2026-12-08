@@ -109,6 +109,7 @@ func TestSnapshotOKRejectsStaleVout(t *testing.T) {
 	}
 
 	setFieldFreshAt("vout", now.Add(-5*time.Second))
+	setFieldFreshAt("status_raw", now.Add(-5*time.Second))
 	markAllStatusRegsFresh(now.Add(-5 * time.Second))
 	if !snapshotOK(snap, now) {
 		t.Fatal("新鲜 vout + 无故障 应判 ok")
@@ -130,6 +131,7 @@ func TestSnapshotOKRejectsUnreadableStatusRegs(t *testing.T) {
 		"status_regs": map[string]any{"fault": []string{}},
 	}
 	setFieldFreshAt("vout", now)
+	setFieldFreshAt("status_raw", now)
 
 	// 不标记 status_regs 新鲜 → 视为不可读
 	if snapshotOK(snap, now) {
@@ -158,6 +160,7 @@ func TestSnapshotOKRecoversAfterFreshRead(t *testing.T) {
 		"status_regs": map[string]any{"fault": []string{}},
 	}
 	setFieldFreshAt("vout", now.Add(-(FieldStaleAge + time.Second)))
+	setFieldFreshAt("status_raw", now.Add(-(FieldStaleAge + time.Second)))
 	markAllStatusRegsFresh(now)
 	if snapshotOK(snap, now) {
 		t.Fatal("vout 过期时不应判 ok")
@@ -165,6 +168,7 @@ func TestSnapshotOKRecoversAfterFreshRead(t *testing.T) {
 
 	// 模拟本轮重新读到 vout: 刷新其最后成功时间
 	setFieldFreshAt("vout", now)
+	setFieldFreshAt("status_raw", now)
 	if !snapshotOK(snap, now) {
 		t.Fatal("vout 恢复读取后应重新判 ok")
 	}
@@ -392,6 +396,7 @@ func TestSnapshotOKRejectsPartialMissingStatusRegs(t *testing.T) {
 		"status_regs": map[string]any{"fault": []string{}},
 	}
 	setFieldFreshAt("vout", now)
+	setFieldFreshAt("status_raw", now)
 	// 只标记除 FANS 外的寄存器新鲜 (模拟 FANS 持续不可读)
 	for _, name := range requiredStatusRegs {
 		if name == "STATUS_FANS" {
@@ -620,6 +625,7 @@ func TestSnapshotOKUsesMeasuredVout(t *testing.T) {
 		"status_regs": map[string]any{"fault": []string{}},
 	}
 	setFieldFreshAt("vout", now)
+	setFieldFreshAt("status_raw", now)
 	markAllStatusRegsFresh(now)
 	if snapshotOK(snap, now) {
 		t.Fatal("实测 0V + 推算 12V 不应判 ok")
