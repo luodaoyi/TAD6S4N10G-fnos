@@ -143,8 +143,9 @@ func TestAlertMonitorEdgeDetect(t *testing.T) {
 	m.mu.Lock()
 	n = len(m.events)
 	m.mu.Unlock()
-	// 事件顺序: 拉低确认先记 assert, 恢复确认再记 clear
-	if n != 2 || m.events[0].Type != "assert" || m.events[1].Type != "clear" {
+	// 事件 prepend (新事件在前, 见 alert.go:164), 所以顺序是:
+	//   events[0] = close (后发生), events[1] = assert (先发生)
+	if n != 2 || m.events[0].Type != "clear" || m.events[1].Type != "assert" {
 		t.Fatalf("应记 assert+clear 两条事件, 得到 %d 条 (%+v)", n, m.events)
 	}
 }
