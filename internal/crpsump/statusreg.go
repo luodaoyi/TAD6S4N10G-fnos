@@ -18,12 +18,18 @@ type statusBitDef struct {
 }
 
 var statusBitDefs = []statusBitDef{
-	// STATUS_INPUT: VIN 欠压/过压, IIN 过流
+	// STATUS_INPUT PMBus v1.3 位定义:
+	//   bit7=VIN_OV_FAULT, bit6=VIN_OV_WARNING
+	//   bit5=VIN_UV_WARNING, bit4=VIN_UV_FAULT
+	//   bit3=IN_OC_WARNING, bit2=IN_OC_FAULT
+	//   bit1=IN_OP_WARNING (输入过功率, 不是过流 — asura 修正原错把 bit1 当 iin_oc)
 	{"STATUS_INPUT", 5, "vin_uv", "warn"},
 	{"STATUS_INPUT", 6, "vin_ov", "warn"},
 	{"STATUS_INPUT", 4, "vin_uv", "fault"},
 	{"STATUS_INPUT", 7, "vin_ov", "fault"},
-	{"STATUS_INPUT", 1, "iin_oc", "fault"}, // IIN_OC_FAULT (PMBus 标准)
+	{"STATUS_INPUT", 3, "iin_oc", "warn"},  // IN_OC_WARNING
+	{"STATUS_INPUT", 2, "iin_oc", "fault"},  // IN_OC_FAULT
+	// bit1=IN_OP_WARNING 暂未映射 (前端无输入过功率 ID, 可后续扩展)
 
 	// STATUS_VOUT: VOUT 欠压/过压
 	{"STATUS_VOUT", 5, "vout_uv", "warn"},
