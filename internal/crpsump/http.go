@@ -175,6 +175,13 @@ func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
 	if prev == nil {
 		return cur
 	}
+	// 本轮 STATUS_WORD 是否有效必须在旧值回填前判定:
+	// backfill 循环 (lines 178-188) 会把 prev.status_raw 回填到 cur, 若本轮 STATUS_WORD
+	// 读失败 (cur.status_raw=nil), 回填后 cur.status_raw 就成了上一轮的旧字符串, 会让
+	// 后续 preserveLatchedStatus 的 swOK 判定误为 true → summary 故障被吞。
+	// readAll 只在 sw != nil && !statusWordGarbage 时才给 status_raw 赋非 nil 值,
+	// 所以 cur["status_raw"] 是否为 nil 就是本轮 STATUS_WORD 有效性的准确信号。
+	swOK := cur["status_raw"] != nil
 	for k, v := range cur {
 		if v == nil && !derivedSnapshotKeys[k] {
 			// vout_measured 与展示用 vout 共用同一份实测新鲜度 (READ_VOUT 的时间戳)
@@ -200,14 +207,12 @@ func mergeSnapshot(prev, cur map[string]any, now time.Time) map[string]any {
 					failed[name] = true
 				}
 			}
-			// swOK: 本轮 STATUS_WORD 是否成功读到且非垃圾 (sw != nil && !statusWordGarbage)
-			// readAll 在 sw 有效时才给 status_raw 赋非 nil 值, 否则保持 nil。
+			// swOK 在回填循环前已计算 (函数体顶部), 直接用。
 			// 传给 preserveLatchedStatus 控制 summary 条目的锁存行为:
 			//   - swOK=true (STATUS_WORD 本轮有效) → 不保留上一轮 summary 条目, 让当前结果决定
 			//   - swOK=false (STATUS_WORD 本轮无效) → 保留上一轮 summary 条目, 否则摘要故障会被吞掉
 			// 这样"上一轮 summary_other, 本轮 STATUS_WORD=0x0000"就会正确清零 summary_other,
-			// 而不是永远锁存 (asura 六审核心 bug)。
-			swOK := cur["status_raw"] != nil
+			// 而不是永远锁存 (asura 六审)。
 			// 读失败的寄存器保留其上一轮已锁存的 fault/warn 位: 锁存故障不应因单次读失败
 			// 就被清除显示 (只有成功读到该寄存器且位清零才清除), 否则持续的单寄存器读失败
 			// 会掩盖真实故障 (coderabbit 评审项)。
