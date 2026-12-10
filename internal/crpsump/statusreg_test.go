@@ -81,6 +81,15 @@ func TestDecodeStatusRegsTempFanCML(t *testing.T) {
 	if !reflect.DeepEqual(d["warn"], []string{"fan"}) {
 		t.Fatalf("风扇 bit5 应为告警, 得到 %v", d["warn"])
 	}
+	// STATUS_FANS_1_2 (0x81) 的 FAN2 位: bit6=FAN2_FAULT, bit4=FAN2_WARNING
+	regs["STATUS_FANS"] = ptr8(0x40)
+	if f2, _ := decodeStatusRegs(regs, nil, nil)["fault"].([]string); !containsStr(f2, "fan") {
+		t.Fatalf("风扇 bit6 应为故障, 得到 %v", f2)
+	}
+	regs["STATUS_FANS"] = ptr8(0x10)
+	if w2, _ := decodeStatusRegs(regs, nil, nil)["warn"].([]string); !containsStr(w2, "fan") {
+		t.Fatalf("风扇 bit4 应为告警, 得到 %v", w2)
+	}
 }
 
 // PSOK 与 VoutReady 取自 STATUS_WORD 且为低有效位

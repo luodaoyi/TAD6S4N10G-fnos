@@ -50,9 +50,12 @@ var statusBitDefs = []statusBitDef{
 	{"STATUS_TEMPERATURE", 7, "ot", "fault"},
 	{"STATUS_TEMPERATURE", 4, "ut", "fault"}, // UT_FAULT (PMBus 标准缺失位)
 
-	// STATUS_FANS: 风扇故障/告警
-	{"STATUS_FANS", 5, "fan", "warn"},
-	{"STATUS_FANS", 7, "fan", "fault"},
+	// STATUS_FANS_1_2 (0x81, PMBus 标准风扇状态; 注意 0x80 是 STATUS_MFR_SPECIFIC 不是风扇):
+	//   bit7=FAN1_FAULT, bit6=FAN2_FAULT, bit5=FAN1_WARNING, bit4=FAN2_WARNING
+	{"STATUS_FANS", 5, "fan", "warn"},  // FAN1_WARNING
+	{"STATUS_FANS", 4, "fan", "warn"},  // FAN2_WARNING
+	{"STATUS_FANS", 7, "fan", "fault"}, // FAN1_FAULT
+	{"STATUS_FANS", 6, "fan", "fault"}, // FAN2_FAULT
 
 	// STATUS_CML: 按 PMBus 规范映射 (asura 五审修正原错误映射):
 	//   bit1=invalid/unsupported data, bit3=memory fault, bit4=processor fault, bit6=comm fault

@@ -240,7 +240,7 @@ var Cmd = map[string]byte{
 	"STATUS_INPUT":       0x7c,
 	"STATUS_TEMPERATURE": 0x7d,
 	"STATUS_CML":         0x7e,
-	"STATUS_FANS":        0x80,
+	"STATUS_FANS":        0x81, // STATUS_FANS_1_2 (0x80 是 STATUS_MFR_SPECIFIC, 不是风扇状态)
 	"READ_VIN":           0x88,
 	"READ_IIN":           0x89,
 	"READ_VOUT":          0x8b,
