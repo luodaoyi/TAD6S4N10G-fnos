@@ -68,15 +68,15 @@ func TestDecodeStatusRegsTempFanCML(t *testing.T) {
 	regs := map[string]*uint8{
 		"STATUS_TEMPERATURE": ptr8(0x80),
 		"STATUS_FANS":        ptr8(0x20),
-		// 0x12 = bit1 (invalid/unsupported data) + bit4 (processor fault)
-		// PMBus 规范 STATUS_CML 映射 (asura 五审修正):
-		//   bit1=invalid_data, bit3=memory, bit4=processor, bit6=comm
+		// STATUS_CML 0x12 = bit1 (COMM) + bit4 (MEM)
+		// PMBus 1.3.1 §10.2.4 / TI TPSM8D6C24 Table 7-77:
+		//   bit6=IVD invalid_data, bit4=MEM memory, bit3=PROC_FLT processor, bit1=COMM comm
 		"STATUS_CML": ptr8(0x12),
 	}
 	d := decodeStatusRegs(regs, nil, nil)
 	f, _ := d["fault"].([]string)
-	if len(f) != 3 || !containsStr(f, "ot") || !containsStr(f, "invalid_data") || !containsStr(f, "processor") {
-		t.Fatalf("故障项应为 OT + invalid_data + processor, 得到 %v", f)
+	if len(f) != 3 || !containsStr(f, "ot") || !containsStr(f, "comm") || !containsStr(f, "memory") {
+		t.Fatalf("故障项应为 OT + comm + memory, 得到 %v", f)
 	}
 	if !reflect.DeepEqual(d["warn"], []string{"fan"}) {
 		t.Fatalf("风扇 bit5 应为告警, 得到 %v", d["warn"])

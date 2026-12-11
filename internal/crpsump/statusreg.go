@@ -57,12 +57,14 @@ var statusBitDefs = []statusBitDef{
 	{"STATUS_FANS", 7, "fan", "fault"}, // FAN1_FAULT
 	{"STATUS_FANS", 6, "fan", "fault"}, // FAN2_FAULT
 
-	// STATUS_CML: 按 PMBus 规范映射 (asura 五审修正原错误映射):
-	//   bit1=invalid/unsupported data, bit3=memory fault, bit4=processor fault, bit6=comm fault
-	{"STATUS_CML", 1, "invalid_data", "fault"},
-	{"STATUS_CML", 3, "memory", "fault"},
-	{"STATUS_CML", 4, "processor", "fault"},
-	{"STATUS_CML", 6, "comm", "fault"},
+	// STATUS_CML (0x7E) —— PMBus 1.3.1 Part II §10.2.4 / TI TPSM8D6C24 Table 7-77:
+	//   bit6=IVD invalid_or_unsupported_data, bit4=MEM memory_fault,
+	//   bit3=PROC_FLT processor/logic_core_fault, bit1=COMM comm_fault
+	// bit5=PEC, bit7=IVC 未映射 (设备可能不实现, 按需扩展).
+	{"STATUS_CML", 6, "invalid_data", "fault"},
+	{"STATUS_CML", 4, "memory", "fault"},
+	{"STATUS_CML", 3, "processor", "fault"},
+	{"STATUS_CML", 1, "comm", "fault"},
 }
 
 // summaryFaultIDs 是 STATUS_WORD 中无 detail 寄存器覆盖的摘要异常位对应的 fault ID。
