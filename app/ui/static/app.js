@@ -3724,8 +3724,15 @@ function activateTab(tabID, focus = false) {
         };
         frame._crpsFit = fit;
         fit();
+        // 内容高度变化 (cfg-ok 切换/图表渲染/告警展开等) 立即重测, 不必等 3s 轮询 —— 修复偶发半屏
+        try {
+          if (frame._crpsRO) frame._crpsRO.disconnect();
+          const ro = new ResizeObserver(() => fit());
+          ro.observe(frame.contentDocument.body);
+          frame._crpsRO = ro;
+        } catch (e) { /* 旧浏览器不支持则退化到轮询校准 */ }
         if (frame._crpsFitTimer) clearInterval(frame._crpsFitTimer);
-        frame._crpsFitTimer = setInterval(fit, 3000); // 内容随数据刷新高度会变, 周期校准
+        frame._crpsFitTimer = setInterval(fit, 3000); // 兜底: 极端情况下周期校准
       });
     } else if (frame && frame._crpsFit) {
       // 已加载过: 切回时立即校准一次 (隐藏期间定时器一直在空转)

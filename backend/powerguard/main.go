@@ -595,11 +595,13 @@ func usage() {
 // 日志沿用 crpsump 自有的 /tmp/psu-monitor.log (自带按大小轮转)，不并入主日志。
 func initCrps(logger *log.Logger, cfgPath string, ctx context.Context, cancel context.CancelFunc) (http.Handler, func()) {
 	sclPin, sdaPin := crpsump.DefaultSCL, crpsump.DefaultSDA
+	alertPin := ""
 	configured := false
 	if data, err := os.ReadFile(cfgPath); err == nil {
 		var cfg struct {
-			Scl string `json:"scl_pin"`
-			Sda string `json:"sda_pin"`
+			Scl   string `json:"scl_pin"`
+			Sda   string `json:"sda_pin"`
+			Alert string `json:"alert_pin"`
 		}
 		if json.Unmarshal(data, &cfg) == nil {
 			if cfg.Scl != "" {
@@ -608,6 +610,7 @@ func initCrps(logger *log.Logger, cfgPath string, ctx context.Context, cancel co
 			if cfg.Sda != "" {
 				sdaPin = cfg.Sda
 			}
+			alertPin = cfg.Alert
 			// 仅完整引脚对(界面保存/探测成功才会双双写盘)才算已配置:
 			// 空文件 {} 或缺字段不得在启动时触发 GPIO 方向初始化
 			configured = cfg.Scl != "" && cfg.Sda != ""
@@ -621,8 +624,15 @@ func initCrps(logger *log.Logger, cfgPath string, ctx context.Context, cancel co
 	// 日志放到 crps.json 同目录 (宿主状态目录), 不使用全局可写的 /tmp
 	crpsump.LogPath = filepath.Join(filepath.Dir(cfgPath), "crps.log")
 	bus := crpsump.NewBus(sclPin, sdaPin, configured)
+	// SMBALERT# 监测针脚 (可选): 与 SCL/SDA 冲突时 NewBus 已回退默认值, 这里只记录失败
+	if alertPin != "" {
+		if ok, msg := bus.SetAlertPin(alertPin); !ok {
+			logger.Printf("crps alert pin %s 不可用: %s", alertPin, msg)
+		}
+	}
 	energy, energyStop := crpsump.StartEnergy(bus, filepath.Join(filepath.Dir(cfgPath), "energy.json"), ctx)
-	crpsump.StartStatusRefresher(bus, ctx) // 状态快照后台刷新: CRPS 页面首开即有数据
+	crpsump.StartAlerts(bus, filepath.Join(filepath.Dir(cfgPath), "alerts.json")) // SMBALERT# 监测 + 告警历史
+	crpsump.StartStatusRefresher(bus, ctx)                                        // 状态快照后台刷新: CRPS 页面首开即有数据
 	crpsump.LogStartup(bus, sclPin, sdaPin)
 	logger.Printf("crps module enabled config=%s energy=%s", cfgPath, filepath.Join(filepath.Dir(cfgPath), "energy.json"))
 	srv := &crpsump.AppServer{Bus: bus, ConfigPath: cfgPath, LifecycleCtx: ctx}

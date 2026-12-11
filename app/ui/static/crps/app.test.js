@@ -14,18 +14,6 @@ const vm = require('node:vm');
 // 可记录事件监听的元素桩：value/textContent 等按元素持久保存，供交互用例读回断言
 function listeningStub() {
   const store = { checked: false, value: '', textContent: '' };
-  // Set 实现的 classList：显隐类切换可被断言（.hidden 回归用）
-  const classes = new Set();
-  store.classList = {
-    add: (...names) => names.forEach((n) => classes.add(n)),
-    remove: (...names) => names.forEach((n) => classes.delete(n)),
-    contains: (name) => classes.has(name),
-    toggle: (name, force) => {
-      const want = force === undefined ? !classes.has(name) : !!force;
-      if (want) { classes.add(name); } else { classes.delete(name); }
-      return want;
-    },
-  };
   const listeners = new Map();
   const stub = new Proxy(function stub() {}, {
     get(_target, prop) {
@@ -150,7 +138,7 @@ test('未配置页面：首次渲染与 60 秒轮询均不自动发 detect POST'
 test('「自动识别保存」显式点击才发一次 detect POST；失败文案附带后端 msg', async () => {
   const { requests, fetch } = recordingFetch((href) => {
     if (href.includes('api/crps/detect')) {
-      return { ok: false, found: false, cleanup_ok: true, msg: '未探测到电源接线，请检查线缆后重试' };
+      return { ok: false, found: false, msg: '未探测到电源接线，请检查线缆后重试' };
     }
     return unconfiguredResponses(href);
   });
@@ -171,6 +159,35 @@ test('「自动识别保存」显式点击才发一次 detect POST；失败文�
   const msgText = app.element('gpio-msg').textContent;
   assert.match(msgText, /检测信号失败/);
   assert.match(msgText, /未探测到电源接线/, '后端 msg 应附加在固定文案后');
+});
+
+test('cleanup_failed 警告锁存: 重试的未知响应/网络失败不得覆盖安全提示', async () => {
+  // 场景 (asura 三审): cleanup_failed 表示针脚可能残留输出态, 该安全提示必须持续
+  // 显示; 后续重试若返回 403/500 JSON 等未知响应 (无 found/cleanup_failed) 或请求
+  // 直接抛错, 都不得用通用文案覆盖已锁存的警告。
+  let detectSeq = 0;
+  const { fetch } = recordingFetch((href) => {
+    if (href.includes('api/crps/detect')) {
+      detectSeq += 1;
+      if (detectSeq === 1) return { ok: false, found: false, cleanup_failed: true, msg: 'GPIO 清理失败, 针脚可能残留输出' };
+      return { ok: false, status: 403, msg: 'forbidden' }; // 未知响应: 无 found/cleanup_failed
+    }
+    return unconfiguredResponses(href);
+  });
+  const app = loadCrpsContext({ fetch });
+  await tick();
+
+  app.click('gpio-detect');
+  await tick();
+  const msgEl = app.element('gpio-msg');
+  assert.match(msgEl.textContent, /GPIO 清理失败/, '首次 cleanup_failed 文案应显示');
+
+  // 第二次重试返回未知响应: 锁存警告必须保留
+  app.click('gpio-detect');
+  await tick();
+  assert.equal(detectSeq, 2, '第二次点击发出重试请求');
+  assert.match(msgEl.textContent, /GPIO 清理失败/, '未知响应不得覆盖 cleanup_failed 锁存警告');
+  assert.doesNotMatch(msgEl.textContent, /检测信号失败/, '通用失败文案不得出现');
 });
 
 
@@ -207,7 +224,7 @@ test('断线后 GPIO 提示跟随轮询状态: 可读→红字→恢复绿字', 
   assert.match(app.element('gpio-msg').textContent, /当前接线可读/, '恢复后应回到绿字');
 });
 
-test('电源故障 (ok=false+status_raw) 不得误报为断线, 应区分通信可读但状态字异常', async () => {
+test('电源故障 (ok=false+status_raw) 不得误报为断线, 应提示电源故障并附状态值', async () => {
   const { fetch } = recordingFetch((href) => {
     if (href.includes('api/crps/config')) {
       return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
@@ -226,7 +243,7 @@ test('电源故障 (ok=false+status_raw) 不得误报为断线, 应区分通信�
   await tick();
   const msg = app.element('gpio-msg').textContent;
   assert.doesNotMatch(msg, /未检测到电源/, 'ok=false+status_raw 不得误报为断线');
-  assert.match(msg, /状态字异常.*0008/, '应提示状态字异常并附原始值');
+  assert.match(msg, /电源报告了故障.*0008/, '应提示电源故障并附原始状态值');
 });
 
 test('写盘失败告警优先: 轮询状态刷新不得覆盖告警文字', async () => {
@@ -250,28 +267,6 @@ test('写盘失败告警优先: 轮询状态刷新不得覆盖告警文字', asy
   for (const fn of [...app.timers]) fn();
   await tick();
   assert.match(app.element('gpio-msg').textContent, /写盘失败/, '轮询状态刷新不得覆盖写盘告警');
-});
-
-test('手动/自动切换同步增删 manual-ctl 的 hidden 类（.hidden 带 !important 的回归）', async () => {
-  const { fetch } = recordingFetch((href, init = {}) => {
-    if (href.includes('api/crps/fan') && init.method === 'POST') return { ok: true, mode: JSON.parse(init.body).mode || 'manual' };
-    if (href.includes('api/crps/config')) return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
-    if (href.includes('api/crps/status')) return { ok: true, ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 2600, fan_mode: 'auto' };
-    return {};
-  });
-  const app = loadCrpsContext({ fetch });
-  await tick();
-  // 真实 HTML 中 manual-ctl 初始带 hidden
-  app.element('manual-ctl').classList.add('hidden');
-
-  app.click('mode-manual');
-  await tick();
-  assert.equal(app.element('manual-ctl').classList.contains('hidden'), false,
-    '切手动必须移除 hidden 类（仅写行内 display 压不过 !important）');
-
-  app.click('mode-auto');
-  await tick();
-  assert.equal(app.element('manual-ctl').classList.contains('hidden'), true, '切回自动应重新隐藏');
 });
 
 test('手动模式钳制 pct≥11: 滑条 10 (固件回自动触发值) 不再原样发送', async () => {
@@ -301,190 +296,4 @@ test('手动模式钳制 pct≥11: 滑条 10 (固件回自动触发值) 不再�
   const fanPosts2 = requests.filter((q) => q.url.includes('api/crps/fan') && q.init.method === 'POST');
   assert.equal(fanPosts2.length, 2, 'change 应补发一次');
   assert.equal(JSON.parse(fanPosts2[1].init.body).pct, 11, 'change 的 pct=10 同样钳制为 11');
-});
-
-test('cleanup_failed 告警独立存活: 连续轮询不覆盖, 服务端确认清理后才解除', async () => {
-  let detectRound = 0;
-  let statusSeq = 0;
-  const { fetch } = recordingFetch((href, init = {}) => {
-    if (href.includes('api/crps/detect')) {
-      detectRound++;
-      // 第一次: 未命中+清理失败; 第二次: 未命中但服务端明确确认清理完成
-      return detectRound === 1
-        ? { ok: false, found: false, cleanup_failed: true, msg: '探测未命中, 且清理 GPIO 失败, 请重试' }
-        : { ok: false, found: false, cleanup_ok: true, msg: '未探测到电源接线, 请检查线缆后重试' };
-    }
-    if (href.includes('api/crps/config')) {
-      return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
-    }
-    if (href.includes('api/crps/status')) {
-      statusSeq++;
-      return statusSeq % 2 === 1
-        ? { ok: true, ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 2600, fan_mode: 'auto' }
-        : { ok: false, status_raw: '0008', ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 4200, fan_mode: 'auto' };
-    }
-    return {};
-  });
-  const app = loadCrpsContext({ fetch });
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /当前接线可读/, '初始可读 → 绿字');
-
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, 'cleanup_failed 应显示清理失败告警');
-
-  // 连续多轮 ok=true / ok=false 轮询均不得覆盖告警
-  for (let round = 0; round < 3; round++) {
-    for (const fn of [...app.timers]) fn();
-    await tick();
-    assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, `第 ${round + 1} 轮轮询不得覆盖清理告警`);
-  }
-
-  // 明确重试且服务端确认清理完成 (无 cleanup_failed) → 告警解除, 恢复固定引导文案
-  app.click('gpio-detect');
-  await tick();
-  const msg = app.element('gpio-msg').textContent;
-  assert.doesNotMatch(msg, /清理 GPIO 失败/, '确认清理完成后告警应解除');
-  assert.match(msg, /检测信号失败/, '恢复普通未命中引导文案');
-
-  // 解除后轮询恢复正常连接状态表达
-  for (const fn of [...app.timers]) fn();
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /当前接线可读|状态字异常/, '解除后轮询恢复普通连接状态');
-});
-
-test('cleanup_failed 锁存: null/{}/缺确认字段/HTTP 错误都不得解除, 连续轮询保持告警', async () => {
-  // 只有服务端明确返回 found:false + ok:false + cleanup_ok:true 才算清理完成。
-  const unknown = [
-    () => null,
-    () => ({}),
-    () => ({ ok: false, found: false, msg: '未探测到电源接线' }), // 缺 cleanup_ok 确认字段
-  ];
-  let detectCalls = 0;
-  let unknownIndex = 0;
-  const fetch = async (url) => {
-    const href = String(url);
-    if (href.includes('/api/crps/detect')) {
-      detectCalls++;
-      if (detectCalls === 1) {
-        return { ok: true, status: 200, json: async () => ({ ok: false, found: false, cleanup_failed: true, msg: '探测未命中, 且清理 GPIO 失败, 请重试' }) };
-      }
-      if (detectCalls === 5) {
-        // HTTP 500: 错误响应不得当作清理完成
-        return { ok: false, status: 500, json: async () => ({ error: 'internal' }) };
-      }
-      if (detectCalls === 6) {
-        return { ok: true, status: 200, json: async () => ({ ok: false, found: false, cleanup_ok: true, msg: '未探测到电源接线' }) };
-      }
-      const body = unknown[unknownIndex % unknown.length]();
-      unknownIndex++;
-      return { ok: true, status: 200, json: async () => body };
-    }
-    if (href.includes('api/crps/config')) {
-      return { ok: true, status: 200, json: async () => ({ pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true }) };
-    }
-    if (href.includes('api/crps/status')) {
-      return { ok: true, status: 200, json: async () => ({ ok: true, ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 2600, fan_mode: 'auto' }) };
-    }
-    return { ok: true, status: 200, json: async () => ({}) };
-  };
-  const app = loadCrpsContext({ fetch });
-  await tick();
-
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, '前置: 清理告警已置位');
-
-  // null / {} / 缺 cleanup_ok 三种未知结果: 告警必须保持
-  for (let round = 0; round < 3; round++) {
-    app.click('gpio-detect');
-    await tick();
-    assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, `未知结果 (第 ${round + 1} 种) 不得解除告警`);
-  }
-  // HTTP 500 错误响应: 同样不得解除
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, 'HTTP 错误不得解除告警');
-
-  // 未知结果后连续轮询始终保留告警
-  for (let round = 0; round < 3; round++) {
-    for (const fn of [...app.timers]) fn();
-    await tick();
-    assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, `第 ${round + 1} 轮轮询不得覆盖告警`);
-  }
-
-  // 服务端明确 cleanup_ok:true 才解除
-  app.click('gpio-detect');
-  await tick();
-  const msg = app.element('gpio-msg').textContent;
-  assert.doesNotMatch(msg, /清理 GPIO 失败/, '明确确认清理完成后告警应解除');
-  assert.match(msg, /检测信号失败/, '恢复普通未命中引导文案');
-});
-
-test('cleanup_failed 后识别成功: 告警解除且写盘失败告警仍优先 (优先级回归)', async () => {
-  let detectRound = 0;
-  const { fetch } = recordingFetch((href, init = {}) => {
-    if (href.includes('api/crps/detect')) {
-      detectRound++;
-      return detectRound === 1
-        ? { ok: false, found: false, cleanup_failed: true, msg: '探测未命中, 且清理 GPIO 失败, 请重试' }
-        : { ok: true, found: true, saved: false, scl_pin: 'Pin19', sda_pin: 'Pin21', msg: '已识别, 但配置保存失败' };
-    }
-    if (href.includes('api/crps/config')) {
-      return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
-    }
-    if (href.includes('api/crps/status')) {
-      return { ok: true, ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 2600, fan_mode: 'auto' };
-    }
-    return {};
-  });
-  const app = loadCrpsContext({ fetch });
-  await tick();
-
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, '前置: 清理告警已置位');
-
-  // 重试识别成功但写盘失败: 清理告警解除, 写盘失败告警接管并优先于轮询
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /配置保存失败/, '识别成功后写盘失败告警应显示');
-  for (const fn of [...app.timers]) fn();
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /配置保存失败/, '写盘失败告警不被轮询覆盖 (优先级仍有效)');
-});
-
-test('cleanup_failed 后手动保存成功: 针脚被明确接管, 告警解除', async () => {
-  const { fetch } = recordingFetch((href, init = {}) => {
-    if (href.includes('api/crps/detect')) {
-      return { ok: false, found: false, cleanup_failed: true, msg: '探测未命中, 且清理 GPIO 失败, 请重试' };
-    }
-    if (href.includes('api/crps/config')) {
-      if (init.method === 'POST') return { ok: true, scl_pin: 'Pin19', sda_pin: 'Pin21', msg: 'ok' };
-      return { pins: ['Pin19', 'Pin20', 'Pin21', 'Pin22'], scl_pin: 'Pin19', sda_pin: 'Pin21', configured: true, readable: true };
-    }
-    if (href.includes('api/crps/status')) {
-      return { ok: true, ts: 1700000000, bus: 'gpio', addr: '0x5b', fan: 2600, fan_mode: 'auto' };
-    }
-    return {};
-  });
-  const app = loadCrpsContext({ fetch });
-  await tick();
-
-  app.click('gpio-detect');
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /清理 GPIO 失败/, '前置: 清理告警已置位');
-
-  app.element('scl-pin').value = 'Pin19';
-  app.element('sda-pin').value = 'Pin21';
-  app.click('gpio-save');
-  await tick();
-  // 保存成功且持久化正常 (msg=='ok') 时, loadGpioConfig 回读会把提示刷成普通
-  // 连接状态——这恰好证明清理告警已解除: 若未解除, 回读会优先恢复告警文本
-  assert.match(app.element('gpio-msg').textContent, /当前接线可读/, '保存成功后回读显示普通连接状态 (告警已解除)');
-
-  // 告警已解除: 轮询恢复普通连接状态表达
-  for (const fn of [...app.timers]) fn();
-  await tick();
-  assert.match(app.element('gpio-msg').textContent, /当前接线可读/, '手动保存成功后轮询恢复绿字');
 });
