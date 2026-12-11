@@ -505,10 +505,11 @@ func emptyStatus(err string) map[string]any {
 
 // attachAlert 把 SMBALERT# 监测状态并入状态快照 (未启用时 enabled=false)
 func attachAlert(m map[string]any) map[string]any {
-	if alertMon == nil {
+	mon := alertMon.Load()
+	if mon == nil {
 		m["alert"] = map[string]any{"enabled": false, "active": false, "count": 0}
 	} else {
-		m["alert"] = alertMon.Brief()
+		m["alert"] = mon.Brief()
 	}
 	return m
 }
@@ -915,11 +916,12 @@ func (s *AppServer) doGet(w http.ResponseWriter, r *http.Request, p string) {
 		}
 	case "/api/alerts":
 		// SMBALERT# 告警历史 (只读; 清零走 POST /api/alerts)
-		if alertMon == nil {
+		mon := alertMon.Load()
+		if mon == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
 			return
 		}
-		s.send(w, 200, alertMon.Snapshot(), "application/json")
+		s.send(w, 200, mon.Snapshot(), "application/json")
 	case "/api/log":
 		// 下载运行日志 (可能含硬件信息, 与写操作同级要求管理员)。
 		// O_NOFOLLOW 拒绝符号链接 (/tmp 多用户可写, 防 root 被劫持读任意文件);
@@ -1122,8 +1124,8 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 		prevAlert := s.Bus.alertPinName()
 		alertChanged := alertPtr != nil && *alertPtr != prevAlert
 		setAlert := func(name string) (bool, string) {
-			if alertMon != nil {
-				return alertMon.SetPin(name)
+			if m := alertMon.Load(); m != nil {
+				return m.SetPin(name)
 			}
 			return s.Bus.SetAlertPin(name)
 		}
@@ -1241,7 +1243,8 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 			"scl_pin": scl, "sda_pin": sda, "msg": resultMsg,
 		}, "application/json")
 	case "/api/alerts":
-		if alertMon == nil {
+		mon := alertMon.Load()
+		if mon == nil {
 			s.send(w, 200, map[string]any{"ok": false, "error": "no-alert"}, "application/json")
 			return
 		}
@@ -1250,7 +1253,7 @@ func (s *AppServer) doPost(w http.ResponseWriter, r *http.Request, p string) {
 			return // 非法/超限 body 已回 400/413
 		}
 		if action, _ := body["action"].(string); action == "reset" {
-			if err := alertMon.Reset(); err != nil { // 内存已清但落盘失败: 如实报错, 避免重启后旧记录复活
+			if err := mon.Reset(); err != nil { // 内存已清但落盘失败: 如实报错, 避免重启后旧记录复活
 				s.send(w, 500, map[string]any{"ok": false, "error": "alerts-save-failed"}, "application/json")
 				return
 			}

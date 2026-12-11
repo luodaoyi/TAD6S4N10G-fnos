@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,7 +54,12 @@ type AlertMonitor struct {
 	fileMu sync.Mutex
 }
 
-var alertMon *AlertMonitor
+// alertMon 是进程级 AlertMonitor 单例。
+// 用 atomic.Pointer 替代裸 *AlertMonitor: attachAlert (http.go) 在刷新快照的 goroutine
+// 里无锁读它, StartAlerts 同步写它, 两个路径必须有 happens-before, 否则数据竞争或
+// 快照里 transiently alert.enabled=false (asura 审计指出 backend/crpsump/main.go 先启
+// StartStatusRefresher goroutine 再调 StartAlerts, 裸包变量无任何同步)。
+var alertMon atomic.Pointer[AlertMonitor]
 
 // StartAlerts 初始化并启动 SMBALERT# 监测。
 // 监测针脚取自 Bus 已加载的配置 (启动时 main 先调 SetAlertPin), 否则重启后监测会失效;
@@ -70,7 +76,7 @@ func StartAlerts(bus *Bus, path string) *AlertMonitor {
 			}
 		}
 	}
-	alertMon = m
+	alertMon.Store(m)
 	go m.loop()
 	return m
 }

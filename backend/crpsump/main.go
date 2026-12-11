@@ -86,10 +86,12 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	srv.LifecycleCtx = ctx
 	energy, energyStop := crpsump.StartEnergy(bus, ep, ctx)
-	crpsump.StartStatusRefresher(bus, ctx) // 状态快照后台刷新: 页面首开即有数据
-	// SMBALERT# 监测 (与宿主对齐): StartAlerts 内部会判断 alertPin 是否设置
+	// SMBALERT# 监测必须在 StartStatusRefresher 之前启动: 刷新 goroutine 一启动就会
+	// readAll → attachAlert → 读 alertMon, 如果 alertMon 还没初始化完, 首帧快照会
+	// transiently alert.enabled=false (asura 审计指出的数据竞争 / happens-before 缺失)。
 	historyPath := filepath.Join(filepath.Dir(ep), "alerts.json")
 	crpsump.StartAlerts(bus, historyPath)
+	crpsump.StartStatusRefresher(bus, ctx) // 状态快照后台刷新: 页面首开即有数据
 
 	// 启动自检: 仅在 GPIO 已配置后才读取电源
 	crpsump.LogStartup(bus, sclPin, sdaPin)

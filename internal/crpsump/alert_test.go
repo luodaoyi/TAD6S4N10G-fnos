@@ -58,10 +58,9 @@ func TestStartAlertsRestoresPin(t *testing.T) {
 	if ok, msg := b.SetAlertPin("Pin21"); !ok {
 		t.Fatalf("Pin21 应设置成功: %s", msg)
 	}
-	old := alertMon // 保存原全局监控器, 用例结束后恢复, 避免污染其它用例
-	m := StartAlerts(b, "")
-	alertMon = m
-	t.Cleanup(func() { alertMon = old })
+	old := alertMon.Load() // 保存原全局监控器, 用例结束后恢复, 避免污染其它用例
+	m := StartAlerts(b, "") // StartAlerts 内部已 alertMon.Store(m), 无需再次赋值
+	t.Cleanup(func() { alertMon.Store(old) })
 	if m.Snapshot()["pin"] != "Pin21" {
 		t.Fatalf("StartAlerts 应恢复告警针脚, 得到 %v", m.Snapshot()["pin"])
 	}
