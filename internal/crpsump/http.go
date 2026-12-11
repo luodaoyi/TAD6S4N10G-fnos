@@ -371,7 +371,7 @@ func snapshotOK(s map[string]any, now time.Time) bool {
 	if mv, present := s["vout_measured"]; present {
 		voutVal = mv
 	}
-	if v, ok := voutVal.(float64); !ok || v <= 1 {
+	if v, ok := voutVal.(float64); !ok || v <= 1 || impossibleValue("vout", v) {
 		return false
 	}
 	// 详细状态寄存器必须全部可读: 任一关键寄存器缺失就无法确认无故障, 不能判正常。
@@ -688,32 +688,35 @@ func readAll(b *Bus) map[string]any {
 		return linear11Ptr(b.readWord(Cmd["READ_FAN1"]))
 	})
 	// 按字段记录本轮成功读取的时间戳 (直接读到的非空值才算, 推算值/旧值补齐不算)。
-	// snapshotOK 只采信新鲜 vout 与 status_regs; stale_fields 据此标出过期/缺失字段。
-	if vin != nil {
+	// 物理不可能值的 pass-through (sanitizeValue 连续 N 轮相同垃圾值后暴露) 也不标新鲜:
+	// 否则 snapshotOK fieldIsFresh 会把垃圾值当本轮实测, okFlag 也会判健康, UI 显示
+	// "电源工作正常" 同时 vout=25V 这种物理不可能值 (asura 审计)。不标新鲜后 stale_fields
+	// 自然把该字段标出, 同时 okFlag/snapshotOK 也加 impossibleValue 防线。
+	if vin != nil && !impossibleValue("vin", *vin) {
 		markFieldFresh("vin")
 	}
-	if iin != nil {
+	if iin != nil && !impossibleValue("iin", *iin) {
 		markFieldFresh("iin")
 	}
-	if vout != nil {
+	if vout != nil && !impossibleValue("vout", *vout) {
 		markFieldFresh("vout")
 	}
-	if iout != nil {
+	if iout != nil && !impossibleValue("iout", *iout) {
 		markFieldFresh("iout")
 	}
-	if pin != nil {
+	if pin != nil && !impossibleValue("pin", *pin) {
 		markFieldFresh("pin")
 	}
-	if pout != nil {
+	if pout != nil && !impossibleValue("pout", *pout) {
 		markFieldFresh("pout")
 	}
-	if t1 != nil {
+	if t1 != nil && !impossibleValue("temp1", *t1) {
 		markFieldFresh("temp1")
 	}
-	if t2 != nil {
+	if t2 != nil && !impossibleValue("temp2", *t2) {
 		markFieldFresh("temp2")
 	}
-	if fan != nil {
+	if fan != nil && !impossibleValue("fan", *fan) {
 		markFieldFresh("fan")
 	}
 	// 风扇当前占空比 (FAN_COMMAND_1 读回): 自动模式下由固件写入目标值, 供界面展示只读滑杆
@@ -763,7 +766,9 @@ func readAll(b *Bus) map[string]any {
 	if p, ok := statusRegs["psok"].(bool); ok {
 		psok = p
 	}
-	okFlag := statusWordOk && vout != nil && *vout > 1 && len(faults) == 0 && psok
+	// vout 必须真实可读且物理可能: sanitizeValue 的 pass-through 会返回不可能值本身 (连续 N 轮相同垃圾值暴露),
+	// 但它永远不能当作健康值 —— 物理不可能说明总线/解码链路有问题, ok 必须判 false (asura 审计)。
+	okFlag := statusWordOk && vout != nil && *vout > 1 && !impossibleValue("vout", *vout) && len(faults) == 0 && psok
 	return attachAlert(map[string]any{
 		"ok": okFlag, "status_raw": statusRaw, "status_regs": statusRegs,
 		"vin": fval(vin), "vout": voutFinal, "vout_calc": calcVout,
